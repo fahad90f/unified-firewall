@@ -257,7 +257,22 @@ fn eliminate_unreachable(policy: &mut CompiledPolicy, report: &mut OptimizationR
     for rule in rules {
         // `keep` is in evaluation order and contains only surviving rules, so
         // any shadow found here is a real one.
-        let shadow = keep.iter().find(|earlier| shadows(earlier, &rule));
+        let shadow = keep
+            .iter()
+            .enumerate()
+            .find(|(i, earlier)| {
+                shadows(earlier, &rule)
+                    // A provisional allow ends its stage for the flows it
+                    // matches, so `earlier` is not what decides those, and a
+                    // rule in a deeper stage still gets to.
+                    && (earlier.layer == rule.layer
+                        || !keep[..*i].iter().any(|r| {
+                            r.layer == earlier.layer
+                                && r.effective_action() == Action::AllowInspect
+                                && may_overlap(r, &rule)
+                        }))
+            })
+            .map(|(_, earlier)| earlier);
         match shadow {
             Some(earlier) => {
                 let by_id = earlier.id;
@@ -292,6 +307,10 @@ fn eliminate_unreachable(policy: &mut CompiledPolicy, report: &mut OptimizationR
 /// Two conditions must both hold: `earlier` must stop evaluation before
 /// `later` would run, and `earlier` must match every flow `later` would.
 fn shadows(earlier: &CompiledRule, later: &CompiledRule) -> bool {
+    // Past its limit, a rate-limited rule lets the flow go on to the next one.
+    if earlier.rate_limit.is_some() {
+        return false;
+    }
     match earlier.effective_action() {
         // A terminal verdict returns immediately, so it shadows everything
         // that comes after it anywhere in the policy.
@@ -307,6 +326,40 @@ fn shadows(earlier: &CompiledRule, later: &CompiledRule) -> bool {
         Action::Alert | Action::Continue => return false,
     }
     covers(earlier, later)
+}
+
+/// Whether some flow could match both rules. Errs towards yes: only a
+/// contradiction visible in the headers says no.
+pub fn may_overlap(a: &CompiledRule, b: &CompiledRule) -> bool {
+    let direction = a.direction == Direction::Any
+        || b.direction == Direction::Any
+        || a.direction == b.direction;
+    let protocol =
+        a.protocol == Protocol::Any || b.protocol == Protocol::Any || a.protocol == b.protocol;
+    let ports = |x: &PortMatch, y: &PortMatch| {
+        x.negate
+            || y.negate
+            || x.ranges.is_empty()
+            || y.ranges.is_empty()
+            || x.ranges
+                .iter()
+                .any(|p| y.ranges.iter().any(|q| p.lo <= q.hi && q.lo <= p.hi))
+    };
+    let addresses = |x: &AddressMatch, y: &AddressMatch| {
+        x.negate
+            || y.negate
+            || x.cidrs.is_empty()
+            || y.cidrs.is_empty()
+            || x.cidrs
+                .iter()
+                .any(|p| y.cidrs.iter().any(|q| p.covers(q) || q.covers(p)))
+    };
+    direction
+        && protocol
+        && ports(&a.source_ports, &b.source_ports)
+        && ports(&a.dest_ports, &b.dest_ports)
+        && addresses(&a.source, &b.source)
+        && addresses(&a.dest, &b.dest)
 }
 
 /// Whether every flow matching `narrow` also matches `wide`.
