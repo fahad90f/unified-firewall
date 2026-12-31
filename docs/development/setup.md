@@ -86,16 +86,23 @@ sudo ./target/debug/ufw-nft revert                                   # remove it
 
 This is genuine kernel enforcement (netfilter), not a simulation. It covers the
 **packet-layer** policy — addresses, ports, protocols, directions; the identity
-and DPI predicates need the kernel module, and any rule nftables cannot express
-is dropped from the output rather than silently weakened (the compiler emits the
-same file as a documented parity artifact).
+and DPI predicates need the kernel module. `apply` refuses a policy whose meaning
+would change without them and lists the rules; `--packet-only` overrides that.
 
 Because a default-deny policy can lock you out of a live machine, prefer a
-lockout-safe trial first — it applies the policy and arms a **detached**
-auto-revert that fires even if the terminal closes:
+lockout-safe trial first — it applies the policy and arms a **detached** timer
+that puts the previous rules back even if the terminal closes:
 
 ```sh
 sudo ./target/debug/ufw-nft trial policies/base/default_deny.yaml 60
+sudo ./target/debug/ufw-nft confirm      # keep it
+```
+
+Tests that load rules must do it in a throwaway network namespace, never on your
+machine. `tests/netns/lab.sh` gives a script a pretend server and internet:
+
+```sh
+sudo -E env "PATH=$PATH" cargo test -p ufw-cli --test server_policy_netns
 ```
 
 Everything lives in the `inet ufw` table, so `revert` removes exactly what was

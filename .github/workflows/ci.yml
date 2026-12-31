@@ -156,7 +156,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install nftables (the emitted artifact's runtime)
-        run: sudo apt-get update && sudo apt-get install -y nftables
+        run: sudo apt-get update && sudo apt-get install -y nftables iproute2 openssh-server
+      # The real `ufw-nft` binary on a pretend VPS: its own network, /etc and
+      # /var/lib per test. Proves that applying a server policy leaves the site,
+      # SSH and outbound traffic working, and that a lockout is refused or undone.
+      - name: Server policies on a pretend VPS
+        env:
+          UFW_NETNS_REQUIRE: "1"
+        run: sudo -E env "PATH=$PATH" cargo test -p ufw-cli --test server_policy_netns
       - name: Real-packet enforcement in a throwaway netns
         env:
           UFW_NFT_REQUIRE: "1"

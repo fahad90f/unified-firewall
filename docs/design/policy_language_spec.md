@@ -114,6 +114,7 @@ rules:
     interfaces: [tun0, utun3]
     schedule: {...}
     rate_limit: {...}             # connection-rate cap on an allow (Linux nft)
+    stateful: true                # keep a permitted flow permitted (see below)
     log: true
     tags: [baseline]
 ```
@@ -125,6 +126,23 @@ rewrite, and the same policy yields the same id on all three platforms, which is
 what makes cross-platform log correlation work.
 
 Renaming a rule is therefore a removal plus an addition, not a modification.
+
+### Replies, and `stateful`
+
+A rule describes who may *start* a conversation. With `stateful: true`, which is
+the default, the rest of that conversation follows: replies and later packets of
+a flow that was permitted are permitted too. You do not write a rule for them.
+
+In nftables this is one `ct state established,related accept` at the top of each
+chain of a default-deny policy. Three consequences are worth knowing:
+
+* A connection that was already open when you apply a stricter policy stays open
+  until it ends. The new policy decides new connections.
+* The line covers the whole chain. If any permit in a default-deny policy says
+  `stateful: false`, the line is left out for all of them, and `ufw-nft apply`
+  reports those permits as unable to carry a conversation.
+* A default-allow policy does not get the line. Its replies pass anyway, and its
+  deny and alert rules keep seeing every packet.
 
 ### Endpoints
 
@@ -241,6 +259,7 @@ rate_limit:
   rate: 20                        # new connections permitted per unit
   per: minute                     # second | minute | hour  (default: second)
   burst: 5                        # momentary excess allowed (default: 0)
+  per_source: true                # a separate budget per address (default: false)
 ```
 
 Applies only to an `allow` or `allow-inspect` rule — a rate limit throttles a
@@ -250,6 +269,16 @@ error. It lowers to a native nftables `limit` statement
 new connections up to the cap, and a flood beyond it fails the match and falls
 through to the default deny. That is SYN-flood and brute-force dampening in the
 kernel's own conntrack path.
+
+Without `per_source` the budget is one number shared by everybody. On a login
+port that is a lockout anyone can cause: spend the budget, and the owner cannot
+connect either. With `per_source: true` every IPv4 address (for IPv6, every /64)
+has its own, kept in a set that forgets an address some minutes after its last
+attempt. The excess is dropped, and logged if the rule says `log: true`. If the
+set ever fills up, new addresses are let through rather than locked out.
+
+Under a default-*allow* policy a limit alone stops nothing, because the excess
+falls through to the default. Follow the rule with a deny for the same traffic.
 
 A rate limit is **decision-invariant**: it never changes the verdict, which is
 why it does not affect cross-platform equivalence — all three platforms still

@@ -7,12 +7,19 @@ exists to be connected to — and that inverts how the policy reads. The
 deliberate openings are on the inbound side, and every one of them is a named
 service, not a relaxation of the default.
 
-These two policies are worked examples of that inversion. They are meant to be
+**To protect a real web server today, use
+[`web_server_behind_proxy.yaml`](web_server_behind_proxy.yaml).** It needs no
+kernel module, and it is the only one here meant to be applied nearly as it is.
+
+The other two are worked examples of that inversion. They are meant to be
 read, adapted, and renamed for a real deployment — the addresses, ports, and
-application identities are placeholders — not applied as-is.
+application identities are placeholders — not applied as-is. Without the kernel
+module `ufw-nft apply` refuses them: their egress is gated on program identity,
+which nftables cannot check, so loading them would cut the server off.
 
 | Policy | The host it describes | The idea it demonstrates |
 | --- | --- | --- |
+| [`web_server_behind_proxy.yaml`](web_server_behind_proxy.yaml) | A VPS whose site is reached through Cloudflare | Closing the way **around** the proxy, with rules nftables can enforce alone |
 | [`web_server.yaml`](web_server.yaml) | A public HTTP/HTTPS server | Open service ports that stay **inspectable**, identity-gated egress, and an inbound IPS on the exposed listener |
 | [`database_server.yaml`](database_server.yaml) | A data-tier host | **Source-scoped** inbound (only the app tier may connect) and near-zero egress — segmentation as the primary control |
 

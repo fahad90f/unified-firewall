@@ -1430,6 +1430,10 @@ pub struct RateLimit {
     pub per: RatePer,
     /// Momentary excess tolerated before the cap engages. 0 means no burst.
     pub burst: u32,
+    /// Give every source address its own budget instead of one shared by the
+    /// whole rule. A shared budget on a login port is a lockout anyone can
+    /// trigger: spend it, and the owner cannot connect either.
+    pub per_source: bool,
 }
 
 // ===========================================================================

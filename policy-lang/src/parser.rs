@@ -876,6 +876,7 @@ impl<'a> Parser<'a> {
                 "rate" => rl.rate = self.value_scalar(&k),
                 "per" => rl.per = self.value_scalar(&k),
                 "burst" => rl.burst = self.value_scalar(&k),
+                "per_source" => rl.per_source = self.value_scalar(&k),
                 _ => self.unknown_key(&k, RATE_LIMIT_KEYS, "a `rate_limit:` block"),
             }
         }

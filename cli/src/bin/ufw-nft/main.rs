@@ -10,23 +10,25 @@
 //!
 //! nftables expresses the packet-layer policy — addresses, ports, protocols,
 //! directions. It cannot express the identity (which signed program) or DPI
-//! (payload) predicates; those are the kernel module's job. The compiler emits
-//! this same file as a documented "parity artifact", and any rule it could not
-//! translate is dropped rather than silently weakened. So this enforces the
-//! L3/L4 policy faithfully and nothing it cannot express — never more than it
-//! says.
+//! (payload) predicates; those are the kernel module's job.
+//!
+//! So a policy that depends on them cannot be loaded as written, and `apply`
+//! refuses it, naming each rule and what its absence would do to traffic. That
+//! matters in both directions: a missing deny lets something through, and a
+//! missing allow under a default-deny policy takes a web server offline.
+//! `--packet-only` is the operator saying "I have read that; load the rest".
 //!
 //! # Not locking yourself out
 //!
 //! A default-deny policy blocks everything it does not explicitly allow, which
-//! on a live machine can cut your own access. Two guards:
+//! on a live machine can cut your own access. Three guards:
 //!
-//! * `apply` warns loudly when the policy is default-drop, and always prints the
-//!   one-line revert.
-//! * `trial <policy> <secs>` applies the policy and arms a **detached**
-//!   auto-revert that fires after `secs` even if this process, or the whole
-//!   terminal, goes away. Test a tightening there first; if it locks you out,
-//!   it heals itself.
+//! * Every live SSH login is checked against the new rules first, and a policy
+//!   that would cut one off is not loaded (see [`ssh_guard`]).
+//! * Over SSH, a default-deny policy is loaded **on trial**. Unless the operator
+//!   runs `confirm` in time, a detached timer puts back what was there before,
+//!   even if this process, or the whole terminal, is gone.
+//! * `trial <policy> <secs>` asks for the same thing explicitly.
 //!
 //! Everything lives in one table, `inet ufw`, so `revert` removes exactly what
 //! this tool added and touches no other firewall rules on the host.
@@ -34,17 +36,24 @@
 mod dashboard;
 mod knock;
 mod license;
+mod ssh_guard;
 mod state;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+use ufw_policy_lang::compiler::linux::{nft_losses, nft_ruleset, LossEffect, NftLoss, NftMode};
 use ufw_policy_lang::{compile_file, CompileOptions};
+use ufw_shared::policy_types::{CompiledPolicy, Decision};
 use ufw_shared::Platform;
 
-/// The nftables artifact the Linux backend emits.
-const NFT_ARTIFACT: &str = "linux/ufw.nft";
+use state::State;
+
+/// How long a default-deny policy applied over SSH waits for `confirm`. Long
+/// enough to open a second session and look at the site; short enough to sit
+/// out if it went wrong.
+const CONFIRM_SECS: u64 = 120;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -55,6 +64,9 @@ fn main() -> ExitCode {
         Some("apply") => cmd_apply(rest),
         Some("boot-apply") => cmd_boot_apply(rest),
         Some("trial") => cmd_trial(rest),
+        Some("confirm") => cmd_confirm(),
+        // Not in the usage text: this is what a trial's timer runs.
+        Some("expire-trial") => cmd_expire_trial(rest),
         Some("status") => cmd_status(),
         Some("revert") => cmd_revert(rest),
         Some("check") => cmd_check(rest),
@@ -88,9 +100,15 @@ fn print_usage() {
 ufw-nft — enforce a Unified Firewall policy on this host with nftables
 
 USAGE:
-    ufw-nft apply  <policy.yaml>          Compile the policy and load it into the kernel
+    ufw-nft apply  <policy.yaml>          Compile the policy and load it into the kernel, replacing
+                                          the previous one. Refuses a policy with rules nftables
+                                          cannot express, and one that would cut a live SSH login.
+                   [--packet-only]        Load it without those rules; prints exactly what is lost
+                   [--confirm-within S]   Undo it after S seconds unless `confirm` is run. Always on
+                                          (120 s) for a default-deny policy applied over SSH.
+    ufw-nft trial  <policy.yaml> <secs>   Same as apply --confirm-within <secs>
+    ufw-nft confirm                       Keep the policy that is on trial
     ufw-nft boot-apply [fallback.yaml]    Restore the last-applied policy at boot (for systemd)
-    ufw-nft trial  <policy.yaml> <secs>   Apply it, then auto-revert after <secs> (lockout-safe)
     ufw-nft status                        Show the loaded ruleset and per-rule counters
     ufw-nft revert                        Remove the ruleset (table inet ufw)
     ufw-nft check  <policy.yaml>          Compile and validate with nft, loading nothing
@@ -124,51 +142,350 @@ A bare policy name is looked up under {} —
 
 // --- commands --------------------------------------------------------------
 
-/// Compile `path`, let the kernel validate it, load it live, and record it for
-/// the dashboard (and for boot restore). The shared core of `apply` and
-/// `boot-apply`.
-fn enforce(path: &Path) -> Result<CompiledRuleset, String> {
-    let compiled = compile_ruleset(path)?;
-    // The kernel's own parser validates it before we commit anything live.
-    nft_pipe(&compiled.nft, true)
-        .map_err(|e| format!("the generated ruleset failed nft's own check: {e}"))?;
-    nft_pipe(&compiled.nft, false)?;
-    if let Err(e) = state::record(path, &compiled, "apply", 0) {
-        eprintln!("  note: could not record dashboard state: {e}");
+/// `<policy> [--packet-only] [--confirm-within SECS]`.
+struct LoadArgs {
+    path: PathBuf,
+    mode: NftMode,
+    confirm_within: Option<u64>,
+}
+
+fn load_args(args: &[String]) -> Result<LoadArgs, String> {
+    let mut name = None;
+    let mut mode = NftMode::Exact;
+    let mut confirm_within = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--packet-only" => mode = NftMode::PacketOnly,
+            "--confirm-within" => {
+                let v = it
+                    .next()
+                    .ok_or("--confirm-within needs a number of seconds")?;
+                confirm_within = Some(trial_secs(v)?);
+            }
+            f if f.starts_with("--") => return Err(format!("unknown flag {f}")),
+            _ if name.is_none() => name = Some(a),
+            _ => return Err(format!("unexpected argument {a}")),
+        }
     }
-    Ok(compiled)
+    Ok(LoadArgs {
+        path: resolve_policy(name.ok_or("usage: ufw-nft apply <policy.yaml>")?)?,
+        mode,
+        confirm_within,
+    })
+}
+
+fn trial_secs(v: &str) -> Result<u64, String> {
+    match v.parse() {
+        Ok(0) => Err("the trial duration must be at least 1 second".into()),
+        Ok(n) => Ok(n),
+        Err(_) => Err(format!("`{v}` is not a number of seconds")),
+    }
 }
 
 fn cmd_apply(args: &[String]) -> Result<(), String> {
-    let path = policy_arg(args)?;
+    load_policy(&load_args(args)?)
+}
+
+fn cmd_trial(args: &[String]) -> Result<(), String> {
+    // `trial <policy> <secs>` with any flags after or between.
+    let secs = args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| !a.starts_with("--"))
+        .nth(1)
+        .map(|(i, _)| i)
+        .ok_or("usage: ufw-nft trial <policy.yaml> <secs>")?;
+    let mut rest = args.to_vec();
+    let secs = trial_secs(&rest.remove(secs))?;
+    let mut load = load_args(&rest)?;
+    load.confirm_within = Some(secs);
+    load_policy(&load)
+}
+
+/// Every check that can stop a policy, then the load. Nothing touches the
+/// running rules until all of them have passed.
+fn load_policy(args: &LoadArgs) -> Result<(), String> {
+    let compiled = compile_ruleset(&args.path, args.mode)?;
+    if !compiled.losses.is_empty() && args.mode == NftMode::Exact {
+        return Err(format!(
+            "not applied: nftables cannot express {} of this policy's rules, and without \
+             them different traffic gets through:\n\n{}\n\
+             \n  Those rules need the kernel module. To load the rest anyway:\n    \
+             ufw-nft apply {} --packet-only\n  Nothing was changed.",
+            compiled.losses.len(),
+            describe_losses(&compiled.losses),
+            args.path.display(),
+        ));
+    }
     if let license::Gate::Deny(why) = license::gate_enforcement() {
         return Err(why);
     }
-    let compiled = enforce(&path)?;
+    let sessions = ssh_guard::sessions();
+    ssh_guard::check(&compiled.policy, args.mode, &sessions)?;
+    // The kernel's own parser validates it before we commit anything live.
+    nft_pipe(&compiled.nft, true)
+        .map_err(|e| format!("the generated ruleset failed nft's own check: {e}"))?;
+
+    let trial = match args.confirm_within {
+        None if compiled.restrictive && !sessions.is_empty() => Some(CONFIRM_SECS),
+        asked => asked,
+    };
+    let mut record = State::new(&args.path, &compiled);
+    let _lock = state::Lock::take()?;
+    let _tracking = compiled.restrictive.then(Tracking::start).transpose()?;
+    match trial {
+        Some(secs) => start_trial(&mut record, secs)?,
+        None => {
+            nft_pipe(&record.ruleset, false)?;
+            if let Err(e) = record.save() {
+                eprintln!(
+                    "  \u{26a0} could not record the policy ({e}): the next boot will not restore it, \
+                     and a trial that was running will still end on its timer."
+                );
+            }
+        }
+    }
 
     println!(
         "applied: {} is now enforced by the kernel (table inet ufw)",
-        path.display()
+        args.path.display()
     );
+    if !compiled.losses.is_empty() {
+        println!(
+            "\n  \u{26a0} PACKET-ONLY: these rules are NOT in force:\n\n{}",
+            describe_losses(&compiled.losses)
+        );
+    }
     if compiled.restrictive {
         println!(
-            "\n  \u{26a0} default-drop policy: traffic this policy does not explicitly allow is now BLOCKED,\n     \
-             including, potentially, your own access to this machine."
+            "\n  \u{26a0} default-drop policy: traffic this policy does not explicitly allow is now BLOCKED."
+        );
+    }
+    if let Some(secs) = trial {
+        println!(
+            "\n  \u{23f1} ON TRIAL: in {secs}s this is undone and the previous rules come back,\n     \
+             even if this terminal closes.\n     \
+             1. {}\n     \
+             2. keep it:   sudo ufw-nft confirm",
+            if sessions.is_empty() {
+                "check that everything you need still works"
+            } else {
+                "open a SECOND SSH session, and check your site; this session proves nothing"
+            }
         );
     }
     println!("\n  inspect:  ufw-nft status");
     println!("  watch:    ufw-nft dashboard   (live rules, denials, attacks)");
-    println!("  undo:     ufw-nft revert   (or: sudo nft delete table inet ufw)");
+    println!("  remove:   ufw-nft revert   (or: sudo nft delete table inet ufw)");
     Ok(())
+}
+
+/// Connection tracking, switched on shortly before a default-deny policy loads.
+///
+/// Linux tracks connections only while some rule asks it to. On a host where
+/// none did, the kernel meets every open connection in the middle: the next
+/// packet the *server* sends looks like a new outbound connection and is
+/// dropped, and the operator's terminal freezes until they press a key. Half a
+/// second of tracking with nothing blocked lets it see that traffic first.
+struct Tracking;
+
+const TRACKING_TABLE: &str = "ufw_tracking";
+
+impl Tracking {
+    fn start() -> Result<Tracking, String> {
+        let chain = |hook: &str| {
+            format!(
+                "chain {hook} {{ type filter hook {hook} priority 0; policy accept; \
+                 ct state established continue; }}\n"
+            )
+        };
+        nft_pipe(
+            &format!(
+                "table inet {TRACKING_TABLE} {{\n{}{}}}\n",
+                chain("input"),
+                chain("output")
+            ),
+            false,
+        )?;
+        // Printed after tracking starts, on purpose: over SSH this line is the
+        // traffic that makes the operator's own session known.
+        println!("checks passed; loading ...");
+        let _ = std::io::stdout().flush();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        Ok(Tracking)
+    }
+}
+
+impl Drop for Tracking {
+    fn drop(&mut self) {
+        // By now the policy's own rules keep tracking on, or nothing was loaded.
+        let _ = nft_run(&["delete", "table", "inet", TRACKING_TABLE]);
+    }
+}
+
+/// The rules a policy loses in nftables, one per line, with the consequence
+/// first: that is what the operator has to decide about.
+fn describe_losses(losses: &[NftLoss]) -> String {
+    let mut out = String::new();
+    for l in losses {
+        let effect = match l.effect {
+            LossEffect::NotInspected => "let through without payload inspection",
+            LossEffect::Blocked => "BLOCKED: what this rule permits is dropped",
+            LossEffect::NotBlocked => "NOT BLOCKED: what this rule stops gets through",
+            LossEffect::RepliesBlocked => "BLOCKED after the first packet: replies are dropped",
+        };
+        out.push_str(&format!(
+            "    {}\n        {effect}\n        because it {}\n",
+            l.rule, l.why
+        ));
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+/// Load `record` for `secs` seconds. The caller holds the lock.
+///
+/// The order is what makes it safe: the record that says how to go back is on
+/// disk, and the timer that will act on it is running, before any rule changes.
+fn start_trial(record: &mut State, secs: u64) -> Result<(), String> {
+    let on_disk = std::fs::read_to_string(state::STATE_PATH).ok();
+    // What to go back to. A trial started during another one goes back past
+    // both, to the last policy somebody confirmed.
+    let (ruleset, previous) = match state::load() {
+        Some(st) if st.is_trial() => (st.previous_ruleset.clone(), st.previous()),
+        st => (loaded_ruleset(st.as_ref())?, st),
+    };
+    record.mode = "trial".into();
+    record.trial_secs = secs;
+    record.trial_id = format!("trial-{}-{}", state::now_unix(), std::process::id());
+    record.previous_ruleset = ruleset;
+    record.previous_state = previous.map(|p| p.to_json()).unwrap_or_default();
+    record
+        .save()
+        .map_err(|e| format!("not applied: could not record how to undo the trial: {e}"))?;
+
+    let undo_record = || match &on_disk {
+        Some(text) => drop(state::save_text(text)),
+        None => state::clear(),
+    };
+    if !arm_timer(&record.trial_id, secs) {
+        undo_record();
+        return Err("not applied: could not start the timer that would undo it".into());
+    }
+    nft_pipe(&record.ruleset, false).map_err(|e| {
+        // nft applies a file completely or not at all, so the old rules stand.
+        undo_record();
+        e
+    })
+}
+
+/// The rules in force now, as text that loads them again. Empty: there are none.
+fn loaded_ruleset(st: Option<&State>) -> Result<String, String> {
+    let out = nft_run(&["-s", "list", "table", "inet", "ufw"])?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return if is_missing_table(&err) {
+            Ok(String::new())
+        } else {
+            Err(with_root_hint(err.trim()))
+        };
+    }
+    Ok(match st {
+        Some(st) if !st.ruleset.is_empty() => st.ruleset.clone(),
+        // Loaded by a version that kept no text: the kernel's own listing.
+        _ => format!(
+            "add table inet ufw\ndelete table inet ufw\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        ),
+    })
+}
+
+/// Start the detached process that ends trial `id`. It outlives this process,
+/// the shell and the terminal, which is the point: a lockout heals itself.
+fn arm_timer(id: &str, secs: u64) -> bool {
+    let Ok(me) = std::env::current_exe() else {
+        return false;
+    };
+    // If this binary is gone or broken by then (an upgrade in the meantime),
+    // removing the table is still better than staying locked out, but only while
+    // this same trial is unconfirmed.
+    let script = format!(
+        "sleep {secs}; '{}' expire-trial {id} || \
+         {{ grep -q {id} {state} && nft delete table inet ufw && rm -f {state}; }}",
+        me.display().to_string().replace('\'', "'\\''"),
+        state = state::STATE_PATH,
+    );
+    spawn_detached(&script)
+}
+
+/// Keep the policy that is on trial.
+fn cmd_confirm() -> Result<(), String> {
+    let _lock = state::Lock::take()?;
+    let mut st = match state::load() {
+        Some(st) if st.is_trial() => st,
+        _ => {
+            return Err(
+                "nothing to confirm: no policy is on trial (if one was, its time ran out and \
+                 the previous rules are back)"
+                    .into(),
+            )
+        }
+    };
+    st.mode = "apply".into();
+    st.trial_secs = 0;
+    st.trial_id.clear();
+    st.previous_ruleset.clear();
+    st.previous_state.clear();
+    st.save()
+        .map_err(|e| format!("not confirmed, the trial will still end on its timer: {e}"))?;
+    println!(
+        "confirmed: {} stays in force, and is restored at boot",
+        st.policy_path
+    );
+    Ok(())
+}
+
+/// End trial `id` if it is still running: put back the previous rules and the
+/// record that goes with them.
+fn cmd_expire_trial(args: &[String]) -> Result<(), String> {
+    let id = args.first().ok_or("usage: ufw-nft expire-trial <id>")?;
+    let _lock = state::Lock::take()?;
+    let st = match state::load() {
+        Some(st) if st.is_trial() && st.trial_id == *id => st,
+        // Confirmed, replaced or reverted in the meantime: nothing of ours left.
+        _ => return Ok(()),
+    };
+    // No table means someone took the firewall down during the trial. Its record
+    // still has to go, but bringing rules back would override them.
+    if !loaded_ruleset(None)?.is_empty() {
+        let restored =
+            !st.previous_ruleset.is_empty() && nft_pipe(&st.previous_ruleset, false).is_ok();
+        if !restored {
+            nft_run(&["delete", "table", "inet", "ufw"])?;
+        }
+    }
+    match st.previous() {
+        Some(previous) => previous.save(),
+        None => {
+            state::clear();
+            Ok(())
+        }
+    }
 }
 
 /// Re-establish the kernel ruleset at boot. nftables does not persist across a
 /// reboot, so a systemd oneshot calls this to load the firewall again. It
-/// restores whatever policy was last `apply`d (recorded in the state file); if
-/// nothing was recorded — or the recorded file is gone — it applies the
-/// fallback policy named as an argument (the installer points this at the
-/// monitor baseline, so a fresh box still comes up protected). Trials are
-/// deliberately not restored: they are meant to be ephemeral and self-revert.
+/// restores whatever policy was last applied and confirmed, as the exact rules
+/// that were loaded then; if nothing was recorded it applies the fallback policy
+/// named as an argument (the installer points this at the monitor baseline, so a
+/// fresh box still comes up protected).
+///
+/// A trial that the reboot interrupted was never confirmed, so the policy before
+/// it is what comes back.
+///
+/// Unlike `apply`, nothing here refuses: there is no operator to read a refusal,
+/// and the alternative would be a host that comes up with no firewall.
 fn cmd_boot_apply(args: &[String]) -> Result<(), String> {
     // At boot a lapsed license means: come up unprotected and say so, rather
     // than fail the unit or silently restore stale rules. (An unlicensed source
@@ -178,15 +495,24 @@ fn cmd_boot_apply(args: &[String]) -> Result<(), String> {
         eprintln!("  this machine is running UNPROTECTED until the license is renewed.");
         return Ok(());
     }
-    if let Some(st) = state::load() {
-        if st.mode == "apply" && !st.policy_path.is_empty() {
-            let recorded = PathBuf::from(&st.policy_path);
-            if recorded.is_file() {
-                let compiled = enforce(&recorded)?;
+    let _lock = state::Lock::take()?;
+    let recorded = match state::load() {
+        Some(st) if st.is_trial() => {
+            eprintln!(
+                "boot: {} was on trial and never confirmed; going back to the policy before it",
+                st.policy_path
+            );
+            st.previous()
+        }
+        st => st,
+    };
+    if let Some(st) = recorded.filter(|st| !st.policy_path.is_empty()) {
+        match boot_restore(&st) {
+            Ok(()) => {
                 println!(
                     "boot: restored last-applied policy {} (table inet ufw){}",
-                    recorded.display(),
-                    if compiled.restrictive {
+                    st.policy_path,
+                    if st.restrictive {
                         " — default-drop"
                     } else {
                         ""
@@ -194,10 +520,10 @@ fn cmd_boot_apply(args: &[String]) -> Result<(), String> {
                 );
                 return Ok(());
             }
-            eprintln!(
-                "  note: recorded policy {} no longer exists; using the fallback",
-                recorded.display()
-            );
+            Err(e) => eprintln!(
+                "  \u{26a0} could not restore {}: {e}; using the fallback",
+                st.policy_path
+            ),
         }
     }
 
@@ -207,7 +533,7 @@ fn cmd_boot_apply(args: &[String]) -> Result<(), String> {
             .to_string()
     })?;
     let path = resolve_policy(fallback)?;
-    let compiled = enforce(&path)?;
+    let compiled = boot_load(&path, NftMode::Exact)?;
     println!(
         "boot: applied fallback policy {} (table inet ufw){}",
         path.display(),
@@ -220,71 +546,66 @@ fn cmd_boot_apply(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_trial(args: &[String]) -> Result<(), String> {
-    if args.len() < 2 {
-        return Err("usage: ufw-nft trial <policy.yaml> <secs>".into());
+/// Bring back `st`: the exact text that was loaded, or, for a record that has
+/// none (or none this nft accepts), its policy file compiled again.
+fn boot_restore(st: &State) -> Result<(), String> {
+    if !st.ruleset.is_empty() {
+        match nft_pipe(&st.ruleset, false) {
+            Ok(()) => return st.save().or_else(note_unrecorded),
+            Err(e) => eprintln!("  note: the recorded rules did not load ({e}); recompiling"),
+        }
     }
-    let path = resolve_policy(&args[0])?;
-    let secs: u64 = args[1]
-        .parse()
-        .map_err(|_| format!("`{}` is not a number of seconds", args[1]))?;
-    if secs == 0 {
-        return Err("the trial duration must be at least 1 second".into());
-    }
-    if let license::Gate::Deny(why) = license::gate_enforcement() {
-        return Err(why);
-    }
+    let mode = if st.packet_only {
+        NftMode::PacketOnly
+    } else {
+        NftMode::Exact
+    };
+    boot_load(Path::new(&st.policy_path), mode).map(drop)
+}
 
-    let compiled = compile_ruleset(&path)?;
-    nft_pipe(&compiled.nft, true)
-        .map_err(|e| format!("the generated ruleset failed nft's own check: {e}"))?;
+fn boot_load(path: &Path, mode: NftMode) -> Result<CompiledRuleset, String> {
+    let compiled = compile_ruleset(path, mode)?;
+    if !compiled.losses.is_empty() {
+        eprintln!(
+            "  \u{26a0} {} is loaded without these rules:\n{}",
+            path.display(),
+            describe_losses(&compiled.losses)
+        );
+    }
     nft_pipe(&compiled.nft, false)?;
+    State::new(path, &compiled)
+        .save()
+        .or_else(note_unrecorded)?;
+    Ok(compiled)
+}
 
-    // Arm a detached watchdog that reverts after `secs`, surviving this
-    // process, the shell, and the terminal — so a lockout heals itself. If it
-    // cannot be armed, revert immediately rather than leave rules up with no
-    // safety net.
-    let script = format!(
-        "sleep {secs}; nft delete table inet ufw 2>/dev/null; rm -f {} 2>/dev/null",
-        state::STATE_PATH
-    );
-    let armed = spawn_detached(&script);
-    if !armed {
-        let _ = nft_run(&["delete", "table", "inet", "ufw"]);
-        return Err(
-            "could not arm the auto-revert watchdog; reverted immediately to stay safe".into(),
-        );
-    }
-    if let Err(e) = state::record(&path, &compiled, "trial", secs) {
-        eprintln!("  note: could not record dashboard state: {e}");
-    }
-
-    println!(
-        "applied: {} is enforced by the kernel (table inet ufw)",
-        path.display()
-    );
-    if compiled.restrictive {
-        println!(
-            "\n  \u{26a0} default-drop policy — non-allowed traffic is BLOCKED for the trial."
-        );
-    }
-    println!(
-        "\n  \u{23f1} TRIAL: this will AUTO-REVERT in {secs}s, even if you close the terminal.\n     \
-         keep it:  ufw-nft apply {}\n     \
-         undo now: ufw-nft revert",
-        path.display()
-    );
+/// At boot the rules matter more than the note about them.
+fn note_unrecorded(e: String) -> Result<(), String> {
+    eprintln!("  note: could not record the restored policy: {e}");
     Ok(())
 }
 
 /// Compile and validate with `nft -c`, loading nothing. This is the command
 /// to run in CI or before a change window: it exercises the exact bytes
 /// `apply` would commit, against the kernel's own parser.
+///
+/// Rules nftables cannot express are listed rather than failed on, so that a
+/// policy written for the kernel module can still be checked here.
 fn cmd_check(args: &[String]) -> Result<(), String> {
-    let path = policy_arg(args)?;
-    let compiled = compile_ruleset(&path)?;
+    let LoadArgs { path, mode, .. } = load_args(args)?;
+    let compiled = compile_ruleset(&path, mode)?;
     nft_pipe(&compiled.nft, true)
         .map_err(|e| format!("the generated ruleset failed nft's own check: {e}"))?;
+    if !compiled.losses.is_empty() {
+        println!(
+            "note: `apply` {} these rules, which nftables cannot express:\n\n{}\n",
+            match mode {
+                NftMode::Exact => "will refuse this policy (without --packet-only) because of",
+                NftMode::PacketOnly => "--packet-only loads this policy without",
+            },
+            describe_losses(&compiled.losses)
+        );
+    }
     println!(
         "ok: {} compiles to a ruleset nft accepts ({} would be enforced; nothing was loaded)",
         path.display(),
@@ -299,8 +620,8 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
 
 /// Print the exact instrumented ruleset `apply` would feed to nft.
 fn cmd_render(args: &[String]) -> Result<(), String> {
-    let path = policy_arg(args)?;
-    let compiled = compile_ruleset(&path)?;
+    let LoadArgs { path, mode, .. } = load_args(args)?;
+    let compiled = compile_ruleset(&path, mode)?;
     print!("{}", compiled.nft);
     Ok(())
 }
@@ -448,6 +769,7 @@ fn cmd_status() -> Result<(), String> {
 /// the rules would vanish anyway) does not erase what the next boot must restore.
 fn cmd_revert(args: &[String]) -> Result<(), String> {
     let keep_state = args.iter().any(|a| a == "--keep-state");
+    let _lock = state::Lock::take()?;
     let out = nft_run(&["delete", "table", "inet", "ufw"])?;
     if out.status.success() {
         if !keep_state {
@@ -481,13 +803,6 @@ fn cmd_revert(args: &[String]) -> Result<(), String> {
 /// Where `make install` / install.sh put the shipped policies.
 const POLICY_DIR: &str = "/etc/unified-firewall/policies";
 
-fn policy_arg(args: &[String]) -> Result<PathBuf, String> {
-    match args.first() {
-        Some(p) => resolve_policy(p),
-        None => Err("usage: ufw-nft apply <policy.yaml>".into()),
-    }
-}
-
 /// Resolve a policy argument: an existing path wins; a bare name is looked up
 /// under the installed policy tree, so `firewall apply default_deny` works
 /// from any directory once the project is installed.
@@ -503,7 +818,7 @@ fn resolve_policy(arg: &str) -> Result<PathBuf, String> {
         if !arg.ends_with(".yaml") {
             names.push(format!("{arg}.yaml"));
         }
-        for sub in ["", "base", "hardening", "applications", "test"] {
+        for sub in ["", "base", "server", "hardening", "applications", "test"] {
             for name in &names {
                 let candidate = Path::new(POLICY_DIR).join(sub).join(name);
                 if candidate.is_file() {
@@ -524,7 +839,13 @@ fn resolve_policy(arg: &str) -> Result<PathBuf, String> {
 pub struct CompiledRuleset {
     /// The instrumented ruleset fed to nft.
     pub nft: String,
-    /// Whether any hooked chain defaults to drop.
+    /// The policy it was made from, for questions about what it decides.
+    pub policy: CompiledPolicy,
+    /// Rules nftables cannot honour, where that changes what gets through.
+    pub losses: Vec<NftLoss>,
+    /// Loaded in spite of `losses`, on the operator's word.
+    pub packet_only: bool,
+    /// Whether the policy defaults to drop, and so can lock its operator out.
     pub restrictive: bool,
     pub policy_name: String,
     pub revision: u64,
@@ -536,7 +857,7 @@ pub struct CompiledRuleset {
 }
 
 /// Compile `path` to its nftables ruleset with per-rule counters added.
-fn compile_ruleset(path: &Path) -> Result<CompiledRuleset, String> {
+fn compile_ruleset(path: &Path, mode: NftMode) -> Result<CompiledRuleset, String> {
     let opts = CompileOptions {
         platforms: vec![Platform::Linux],
         // The equivalence verifier compares three backends; enforcing on one
@@ -563,21 +884,17 @@ fn compile_ruleset(path: &Path) -> Result<CompiledRuleset, String> {
     let artifact = comp
         .artifact(Platform::Linux)
         .ok_or_else(|| "the compiler produced no Linux artifact".to_string())?;
-    let raw = artifact
-        .file(NFT_ARTIFACT)
-        .map(|f| f.contents.clone())
-        .ok_or_else(|| "the compiler produced no nftables artifact".to_string())?;
     let policy_json = artifact
         .file("linux/ufw_policy.json")
         .map(|f| f.contents.clone())
         .unwrap_or_else(|| "{}".to_string());
 
-    // `policy drop;` on a hooked chain is nftables' way of spelling
-    // default-deny; its presence is what makes a policy able to lock you out.
-    let restrictive = raw.contains("policy drop");
     Ok(CompiledRuleset {
-        nft: add_counters(&raw),
-        restrictive,
+        nft: add_counters(&nft_ruleset(policy, mode)),
+        policy: policy.clone(),
+        losses: nft_losses(policy),
+        packet_only: mode == NftMode::PacketOnly,
+        restrictive: policy.default_action == Decision::Deny,
         policy_name,
         revision,
         policy_json,
@@ -643,6 +960,12 @@ fn counter_line(line: &str) -> String {
         if head.ends_with(verdict) && !head.ends_with(&format!("counter {verdict}")) {
             let base = &head[..head.len() - verdict.len()];
             return format!("{base}counter {verdict}{comment}");
+        }
+    }
+    // Packet-only: a provisional permit hands the packet on to a later chain.
+    if let Some(i) = head.rfind("goto ") {
+        if !head[..i].ends_with("counter ") {
+            return format!("{}counter {}{comment}", &head[..i], &head[i..]);
         }
     }
     // An alert rule has no verdict: its last statement is the log itself
@@ -801,8 +1124,26 @@ table inet ufw {
     }
 
     #[test]
+    fn a_hand_over_to_a_later_chain_is_counted_too() {
+        let line = "        tcp dport { 443 } goto input_after_packet comment \"web\"";
+        let once = counter_line(line);
+        assert!(once.contains("counter goto input_after_packet comment"));
+        assert_eq!(counter_line(&once), once, "must be idempotent");
+    }
+
+    #[test]
     fn structure_lines_are_left_alone() {
-        for line in ["table inet ufw {", "    chain output {", "    }", "}", ""] {
+        for line in [
+            "add table inet ufw",
+            "delete table inet ufw",
+            "table inet ufw {",
+            "    set limit_00000007_v4 {",
+            "        type ipv4_addr; size 65535; flags dynamic,timeout; timeout 10m;",
+            "    chain output {",
+            "    }",
+            "}",
+            "",
+        ] {
             assert_eq!(counter_line(line), line);
         }
     }

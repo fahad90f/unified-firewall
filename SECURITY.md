@@ -46,8 +46,17 @@ blocks is a vulnerability in the operator.
 | **Licensing / activation** | Supabase edge functions + a client node-lock | A **deterrent**, not DRM (see `website/LICENSING.md`). |
 
 The packet layer is real enforcement: after `firewall apply`, the kernel filters
-this host's traffic against the policy, and nothing the compiler cannot express
-is silently added — untranslatable rules are dropped, not weakened.
+this host's traffic against the policy. Rules nftables cannot express are never
+dropped in silence: `apply` refuses such a policy and names the rules, unless
+`--packet-only` is given, which prints what is lost. That no rule goes missing
+unreported is property-tested against the reference evaluator
+(`policy-lang/tests/nft_loss_tests.rs`).
+
+**Lockout.** `apply` refuses a policy that would cut an SSH login that is open
+at that moment, and over SSH it loads a default-deny policy only on trial, until
+`ufw-nft confirm`. Tested with real packets in network namespaces
+(`cli/tests/server_policy_netns.rs`), over IPv4. This protects the logins it can
+see: it cannot know about an address you will connect from tomorrow.
 
 ## Audit status (honest)
 

@@ -113,6 +113,7 @@ From then on, `firewall` in a terminal is the whole project:
 ```sh
 firewall apply default_allow      # enforce: deny the indefensible, log the rest
 firewall trial default_deny 60    # try default-deny with a 60s auto-revert
+firewall confirm                  # keep the policy that is on trial
 firewall status                   # the loaded rules, live packet counters
 firewall revert                   # back out completely
 ```
@@ -126,7 +127,28 @@ and active connections. It is read-only and binds loopback.
 
 This is real enforcement of the L3/L4 policy via `ufw-nft` (one nftables
 table, `inet ufw`, nothing else touched). Identity and DPI rules still need
-the kernel module below.
+the kernel module below. A policy that depends on them is **refused**, with the
+list of rules nftables cannot express and what each would do to traffic;
+`--packet-only` loads the rest and prints what is lost.
+
+### On a web server
+
+```sh
+sudo firewall apply web_server_behind_proxy   # on trial for 120 s when run over SSH
+sudo firewall confirm                         # from a second SSH session, to keep it
+```
+
+[`policies/server/web_server_behind_proxy.yaml`](policies/server/web_server_behind_proxy.yaml)
+opens 80 and 443 to Cloudflare's address ranges only, rate limits SSH per source
+address, and allows outbound DNS, NTP, HTTP and HTTPS. It needs no kernel module.
+Read the comments at the top of the file first: they say what it will block.
+
+Before anything changes, `apply` checks every SSH login that is open at that
+moment and refuses a policy that would cut one off. Over SSH, a default-deny
+policy then runs on trial: without `confirm` in time, the previous rules come
+back. `cli/tests/server_policy_netns.rs` proves both with real packets, in
+network namespaces, over IPv4. The IPv6 rules are checked by nft's own parser
+only.
 
 ## The live operations console
 

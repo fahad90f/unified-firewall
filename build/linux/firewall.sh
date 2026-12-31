@@ -8,6 +8,7 @@
 #   firewall apply default_allow    enforce a policy (bare names resolve
 #                                   under /etc/unified-firewall/policies)
 #   firewall trial default_deny 60  try a policy with a 60s auto-revert
+#   firewall confirm                keep the policy that is on trial
 #   firewall status                 the loaded ruleset with live counters
 #   firewall revert                 remove everything this tool loaded
 #   firewall check <policy>         validate without loading anything

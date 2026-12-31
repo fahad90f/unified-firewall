@@ -632,6 +632,12 @@ impl Analyzer {
             .and_then(|b| self.parse_u32(b, 1_000_000, "rate_limit.burst"))
             .unwrap_or(0);
 
+        let per_source = rl
+            .per_source
+            .as_ref()
+            .and_then(|v| self.parse_bool(v))
+            .unwrap_or(false);
+
         // Honest about the capability gap: nftables enforces this on Linux; the
         // WFP and Network Extension backends do not yet, so the rule permits at
         // the same verdict on all three — it is only throttled on Linux.
@@ -644,13 +650,23 @@ impl Analyzer {
             codes::RATE_LIMIT_PLATFORM,
             rl.span,
             format!(
-                "`{name}` caps new connections at {rate}/{} (burst {burst}); enforced on Linux \
+                "`{name}` caps new connections at {rate}/{}{} (burst {burst}); enforced on Linux \
                  via nftables, not yet on Windows or macOS",
-                per.as_nft()
+                per.as_nft(),
+                if per_source {
+                    " per source address"
+                } else {
+                    ""
+                }
             ),
         );
 
-        Some(RateLimit { rate, per, burst })
+        Some(RateLimit {
+            rate,
+            per,
+            burst,
+            per_source,
+        })
     }
 
     /// Defense Layer 1: when the profile says perimeter crossings must be

@@ -55,7 +55,7 @@ use crate::compiler::{
     evaluation_order_key, Artifact, Backend, DecisionModel, Engine, GeneratedFile, ModelRule,
 };
 use crate::error::{codes, Diagnostic, Diagnostics, Span};
-use crate::optimizer::is_ebpf_expressible;
+use crate::optimizer::{is_ebpf_expressible, may_overlap};
 
 pub struct LinuxBackend;
 
@@ -98,7 +98,10 @@ impl Backend for LinuxBackend {
                 "linux/ufw_policy.json",
                 emit_json(policy, &ordered, &offloaded),
             ),
-            GeneratedFile::new("linux/ufw.nft", emit_nftables(policy, &ordered)),
+            GeneratedFile::new(
+                "linux/ufw.nft",
+                emit_nftables(policy, &ordered, NftMode::Exact),
+            ),
         ];
 
         Artifact {
@@ -558,7 +561,15 @@ fn netfilter_hook(d: Direction) -> &'static str {
 /// external); a predicate whose exact lowering does not exist — a negated
 /// zone+address combination, say — becomes a comment rather than a rule that
 /// matches more or less than the policy said.
-fn emit_nftables(policy: &CompiledPolicy, ordered: &[CompiledRule]) -> String {
+///
+/// `stateful: true` (the default) means a flow a rule allowed stays allowed:
+/// its later packets and its replies are not decided again. On a default-deny
+/// policy that is one `ct state established,related accept` at the top of each
+/// chain. Without it every reply meets the default drop, which made each shipped
+/// default-deny policy block everything it claimed to allow. A default-allow
+/// policy needs no such line — its replies already pass — and does not get one,
+/// so its deny and alert rules keep seeing, and counting, every packet.
+fn emit_nftables(policy: &CompiledPolicy, ordered: &[CompiledRule], mode: NftMode) -> String {
     let mut s = String::new();
     let _ = write!(
         s,
@@ -572,56 +583,405 @@ fn emit_nftables(policy: &CompiledPolicy, ordered: &[CompiledRule]) -> String {
          # full policy including identity and DPI predicates, which nftables cannot\n\
          # express; those rules appear below as comments so this file never implies\n\
          # coverage it does not have.\n\n\
+         # Replace the table in one transaction. Without these two lines `nft -f`\n\
+         # appends, and whatever was loaded before keeps deciding first.\n\
+         add table inet ufw\n\
+         delete table inet ufw\n\
          table inet ufw {{\n",
         policy.name, policy.revision
     );
 
-    for (chain, hook, dir) in [
-        ("input", "input", Direction::Inbound),
-        ("output", "output", Direction::Outbound),
+    for r in ordered {
+        if matches!(r.rate_limit, Some(rl) if rl.per_source)
+            && matches!(
+                nft_rule(policy, r, Direction::Any, mode),
+                Lowering::Lines(_)
+            )
+        {
+            s.push_str(&source_limit_sets(r));
+        }
+    }
+
+    let tracked = replies_are_tracked(policy, ordered);
+    for (chain, dir) in [
+        ("input", Direction::Inbound),
+        ("output", Direction::Outbound),
     ] {
         let _ = write!(
             s,
-            "    chain {} {{\n        type filter hook {} priority 0; policy {};\n",
-            chain,
-            hook,
+            "    chain {chain} {{\n        type filter hook {chain} priority 0; policy {};\n",
             match policy.default_action {
                 Decision::Allow => "accept",
                 Decision::Deny => "drop",
             }
         );
-        for r in ordered {
-            if !r.direction.matches(dir) {
-                continue;
-            }
-            match nft_rule(policy, r, dir) {
-                Lowering::Lines(lines) => {
-                    for line in lines {
-                        let _ = writeln!(s, "        {line}");
-                    }
-                }
-                Lowering::Kernel(reason) => {
-                    let _ = writeln!(
-                        s,
-                        "        # [{}] `{}` {reason}; enforced by the kernel module only",
-                        r.layer.as_str(),
-                        r.name,
-                    );
-                }
-                Lowering::Unmatchable(reason) => {
-                    let _ = writeln!(
-                        s,
-                        "        # [{}] `{}` {reason}; it can never match a packet and is omitted",
-                        r.layer.as_str(),
-                        r.name,
-                    );
-                }
+        if tracked {
+            let _ = writeln!(
+                s,
+                "        ct state established,related accept comment \"{REPLIES_RULE}\""
+            );
+        }
+        let mut provisional: Vec<Layer> = Vec::new();
+        for r in ordered.iter().filter(|r| r.direction.matches(dir)) {
+            emit_rule(&mut s, policy, r, dir, mode);
+            if permits_provisionally(policy, r, mode) && !provisional.contains(&r.layer) {
+                provisional.push(r.layer);
             }
         }
         s.push_str("    }\n");
+
+        // Packet-only: `allow-inspect` permits a flow unless a *later stage*
+        // denies it. That is exactly a jump into a chain holding the later
+        // stages' rules and ending in accept, so nothing about the permit itself
+        // is approximated; only payload and identity predicates are missing.
+        let mut i = 0;
+        while i < provisional.len() {
+            let stage = provisional[i];
+            i += 1;
+            let _ = writeln!(s, "    chain {} {{", after_chain(dir, stage));
+            for r in ordered
+                .iter()
+                .filter(|r| r.direction.matches(dir))
+                .filter(|r| r.layer.stage_index() > stage.stage_index())
+            {
+                emit_rule(&mut s, policy, r, dir, mode);
+                if permits_provisionally(policy, r, mode) && !provisional.contains(&r.layer) {
+                    provisional.push(r.layer);
+                }
+            }
+            s.push_str("        accept comment \"allowed-uninspected\"\n    }\n");
+        }
     }
     s.push_str("}\n");
     s
+}
+
+/// The name carried by the line that admits replies and later packets of flows
+/// the policy already allowed. Shown in the console and in `status`.
+pub const REPLIES_RULE: &str = "replies-to-allowed-flows";
+
+/// Whether the emitted ruleset admits replies through connection tracking.
+///
+/// Only a default-deny policy needs it, and only when every rule that can permit
+/// a flow is stateful: one line covers the whole chain, so a single
+/// `stateful: false` permit would be widened by it. In that case the line is
+/// left out and [`nft_losses`] reports it.
+fn replies_are_tracked(policy: &CompiledPolicy, ordered: &[CompiledRule]) -> bool {
+    policy.default_action == Decision::Deny
+        && ordered
+            .iter()
+            .filter(|r| matches!(r.effective_action(), Action::Allow | Action::AllowInspect))
+            .all(|r| r.stateful)
+}
+
+/// Write one rule, or the comment explaining why it is not there.
+fn emit_rule(
+    s: &mut String,
+    policy: &CompiledPolicy,
+    r: &CompiledRule,
+    dir: Direction,
+    mode: NftMode,
+) {
+    match nft_rule(policy, r, dir, mode) {
+        Lowering::Lines(lines) => {
+            for line in lines {
+                let _ = writeln!(s, "        {line}");
+            }
+        }
+        Lowering::Kernel(reason) => {
+            let _ = writeln!(
+                s,
+                "        # [{}] `{}` {reason}; enforced by the kernel module only",
+                r.layer.as_str(),
+                r.name,
+            );
+        }
+        Lowering::Unmatchable(reason) => {
+            let _ = writeln!(
+                s,
+                "        # [{}] `{}` {reason}; it can never match a packet and is omitted",
+                r.layer.as_str(),
+                r.name,
+            );
+        }
+    }
+}
+
+/// `input_after_packet`: where a flow provisionally permitted at `stage` goes.
+fn after_chain(dir: Direction, stage: Layer) -> String {
+    format!(
+        "{}_after_{}",
+        if dir == Direction::Outbound {
+            "output"
+        } else {
+            "input"
+        },
+        stage.as_str().replace('-', "_")
+    )
+}
+
+fn permits_provisionally(policy: &CompiledPolicy, r: &CompiledRule, mode: NftMode) -> bool {
+    mode == NftMode::PacketOnly
+        && r.effective_action() == Action::AllowInspect
+        && !inspection_never_runs(r)
+        && matches!(
+            nft_rule(policy, r, Direction::Any, mode),
+            Lowering::Lines(_)
+        )
+}
+
+/// The per-family sets behind a `per_source` rate limit. Entries expire, so a
+/// scan cannot fill them for good.
+fn source_limit_sets(r: &CompiledRule) -> String {
+    let timeout = match r.rate_limit.map(|rl| rl.per) {
+        Some(RatePer::Hour) => "2h",
+        Some(RatePer::Minute) => "10m",
+        _ => "1m",
+    };
+    ["ipv4_addr", "ipv6_addr"]
+        .iter()
+        .zip(["v4", "v6"])
+        .map(|(ty, fam)| {
+            format!(
+                "    set {} {{\n        type {ty}; size 65535; flags dynamic,timeout; \
+                 timeout {timeout};\n    }}\n",
+                source_limit_set(r, fam)
+            )
+        })
+        .collect()
+}
+
+fn source_limit_set(r: &CompiledRule, fam: &str) -> String {
+    format!("limit_{:08x}_{fam}", r.id)
+}
+
+/// How to treat rules nftables cannot fully express.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NftMode {
+    /// Load only what nftables expresses exactly. `ufw-nft apply` refuses a
+    /// policy for which [`nft_losses`] is not empty.
+    Exact,
+    /// The operator accepted the losses: `allow-inspect` permits without
+    /// inspecting, and identity, payload and scheduled rules are absent.
+    PacketOnly,
+}
+
+/// The ruleset `ufw-nft` loads for `mode`.
+pub fn nft_ruleset(policy: &CompiledPolicy, mode: NftMode) -> String {
+    emit_nftables(policy, &ordered(policy), mode)
+}
+
+/// What a rule missing from the nftables ruleset does to real traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LossEffect {
+    /// Permitted, but nothing looks at the payload.
+    NotInspected,
+    /// Traffic this rule permits is dropped.
+    Blocked,
+    /// Traffic this rule stops gets through.
+    NotBlocked,
+    /// Replies and later packets of permitted flows are dropped.
+    RepliesBlocked,
+}
+
+/// One rule nftables cannot honour, where that changes what gets through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NftLoss {
+    pub rule: String,
+    /// Completes "`rule` …", e.g. "needs process context".
+    pub why: String,
+    pub effect: LossEffect,
+}
+
+/// Every rule whose absence from the nftables ruleset changes a verdict.
+///
+/// Empty means the ruleset decides every flow as the policy does. A rule that
+/// cannot be lowered but whose absence changes nothing (an alert, or a permit
+/// that the default already grants) is not a loss: refusing over it would make
+/// the shipped default-allow policies unusable for no gain. Where the answer is
+/// not provable from headers alone the rule *is* reported.
+pub fn nft_losses(policy: &CompiledPolicy) -> Vec<NftLoss> {
+    let rules = ordered(policy);
+    let lowered = |r: &CompiledRule| {
+        matches!(
+            nft_rule(policy, r, Direction::Any, NftMode::PacketOnly),
+            Lowering::Lines(_)
+        )
+    };
+    let default_deny = policy.default_action == Decision::Deny;
+    let mut out = Vec::new();
+
+    for (i, r) in rules.iter().enumerate() {
+        let action = r.effective_action();
+        if matches!(action, Action::Alert | Action::Continue) {
+            continue;
+        }
+        let why = match nft_rule(policy, r, Direction::Any, NftMode::Exact) {
+            Lowering::Kernel(why) => why,
+            Lowering::Lines(_) | Lowering::Unmatchable(_) => continue,
+        };
+        // A later rule that is present and could decide the same flow the other way.
+        let later = |want: &[Action], same_stage: bool| {
+            rules[i + 1..].iter().any(|o| {
+                (!same_stage || o.layer == r.layer)
+                    && want.contains(&o.effective_action())
+                    && lowered(o)
+                    && may_overlap(r, o)
+            })
+        };
+        // An `allow-inspect` ends its own stage: later rules of that stage do not
+        // run. Without it a plain allow there answers for good, and a deny in a
+        // deeper stage is never reached.
+        let hides_an_allow = || later(&[Action::Allow], true) && later(&[Action::Deny], false);
+        let effects: &[(LossEffect, bool)] = &match action {
+            Action::Allow => [
+                (
+                    LossEffect::Blocked,
+                    default_deny || later(&[Action::Deny], false),
+                ),
+                (LossEffect::NotBlocked, false),
+            ],
+            Action::AllowInspect if lowered(r) => [
+                (
+                    LossEffect::NotInspected,
+                    default_deny || later(&[Action::Deny], true) || hides_an_allow(),
+                ),
+                (LossEffect::NotBlocked, false),
+            ],
+            Action::AllowInspect => [
+                (
+                    LossEffect::Blocked,
+                    default_deny || later(&[Action::Deny], true),
+                ),
+                (LossEffect::NotBlocked, hides_an_allow()),
+            ],
+            _ => [
+                (LossEffect::Blocked, false),
+                (
+                    LossEffect::NotBlocked,
+                    !default_deny
+                        || later(&[Action::Allow, Action::AllowInspect], false)
+                        || rules[..i].iter().any(|o| {
+                            o.effective_action() == Action::AllowInspect
+                                && o.layer != r.layer
+                                && may_overlap(r, o)
+                        }),
+                ),
+            ],
+        };
+        out.extend(
+            effects
+                .iter()
+                .filter(|(_, applies)| *applies)
+                .map(|(effect, _)| NftLoss {
+                    rule: r.name.clone(),
+                    why: why.clone(),
+                    effect: *effect,
+                }),
+        );
+    }
+
+    if default_deny && !replies_are_tracked(policy, &rules) {
+        for r in rules.iter().filter(|r| {
+            !r.stateful && matches!(r.effective_action(), Action::Allow | Action::AllowInspect)
+        }) {
+            out.push(NftLoss {
+                rule: r.name.clone(),
+                why: "says `stateful: false`, and nftables tracks replies for a whole chain or \
+                      not at all"
+                    .into(),
+                effect: LossEffect::RepliesBlocked,
+            });
+        }
+    }
+    out
+}
+
+/// What the loaded ruleset decides for a flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NftDecision {
+    pub first_packet: Decision,
+    /// The deciding rule; `None` is the default action.
+    pub rule: Option<String>,
+    /// Later packets in both directions pass. A permitted first packet with a
+    /// blocked reply is not a usable connection.
+    pub carries_a_session: bool,
+}
+
+/// Decides flows the way the loaded ruleset will. Built on the same lowering the
+/// emitter uses, so the two cannot disagree about which rules are present.
+pub struct NftModel {
+    default_action: Decision,
+    rules: Vec<CompiledRule>,
+    tracked: bool,
+}
+
+impl NftModel {
+    pub fn new(policy: &CompiledPolicy, mode: NftMode) -> Self {
+        let all = ordered(policy);
+        NftModel {
+            default_action: policy.default_action,
+            tracked: replies_are_tracked(policy, &all),
+            rules: all
+                .into_iter()
+                .filter(|r| {
+                    matches!(
+                        nft_rule(policy, r, Direction::Any, mode),
+                        Lowering::Lines(_)
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    pub fn decide(&self, ctx: &FlowContext<'_>) -> NftDecision {
+        let (first_packet, rule) = self.walk(ctx);
+        NftDecision {
+            first_packet,
+            rule: rule.map(|r| r.name.clone()),
+            carries_a_session: first_packet == Decision::Allow
+                && (self.tracked || self.later_packets_pass(ctx, rule)),
+        }
+    }
+
+    fn walk(&self, ctx: &FlowContext<'_>) -> (Decision, Option<&CompiledRule>) {
+        let mut standing = (self.default_action, None);
+        let mut past: Option<usize> = None;
+        for r in &self.rules {
+            if past.is_some_and(|stage| r.layer.stage_index() <= stage) || !r.matches(ctx) {
+                continue;
+            }
+            match r.effective_action() {
+                Action::Allow => return (Decision::Allow, Some(r)),
+                Action::Deny => return (Decision::Deny, Some(r)),
+                Action::AllowInspect => {
+                    standing = (Decision::Allow, Some(r));
+                    past = Some(r.layer.stage_index());
+                }
+                Action::Alert | Action::Continue => {}
+            }
+        }
+        standing
+    }
+
+    /// Without tracking every packet is judged alone: the reply must be
+    /// permitted too, and a rule with one shared rate limit matches only a
+    /// connection's first packet.
+    fn later_packets_pass(&self, ctx: &FlowContext<'_>, by: Option<&CompiledRule>) -> bool {
+        let first_only = self.default_action == Decision::Deny
+            && by
+                .and_then(|r| r.rate_limit)
+                .is_some_and(|rl| !rl.per_source);
+        let mut reply = ctx.clone();
+        reply.direction = match ctx.direction {
+            Direction::Inbound => Direction::Outbound,
+            _ => Direction::Inbound,
+        };
+        std::mem::swap(&mut reply.src_ip, &mut reply.dst_ip);
+        std::mem::swap(&mut reply.src_port, &mut reply.dst_port);
+        std::mem::swap(&mut reply.src_zone, &mut reply.dst_zone);
+        !first_only && self.walk(&reply).0 == Decision::Allow
+    }
 }
 
 /// What became of one policy rule on the way into nftables.
@@ -668,7 +1028,12 @@ enum SideMatch {
     NoFamily,
 }
 
-fn nft_rule(policy: &CompiledPolicy, r: &CompiledRule, chain_dir: Direction) -> Lowering {
+fn nft_rule(
+    policy: &CompiledPolicy,
+    r: &CompiledRule,
+    chain_dir: Direction,
+    mode: NftMode,
+) -> Lowering {
     if r.app.is_some() || r.dpi.is_some() {
         return Lowering::Kernel(format!(
             "needs {} context",
@@ -689,8 +1054,17 @@ fn nft_rule(policy: &CompiledPolicy, r: &CompiledRule, chain_dir: Direction) -> 
     // the module-off path. It cannot be expressed as a non-terminal permit, so it
     // belongs to the kernel module (which does the inspection it names); emitting
     // it as a comment lets the flow fall through to the deeper rules and the
-    // default policy, which is fail-closed rather than fail-open.
-    if r.effective_action() == Action::AllowInspect {
+    // default policy, which is fail-closed rather than fail-open. Only the
+    // explicit packet-only mode, whose user has been told that nothing inspects
+    // the payload, gets the permit — see `after_chain`.
+    //
+    // ICMP is the exception that is no approximation: the later stages do not
+    // run for it (`stage_applies`), so its provisional permit is already final.
+    let action = match r.effective_action() {
+        Action::AllowInspect if inspection_never_runs(r) => Action::Allow,
+        a => a,
+    };
+    if action == Action::AllowInspect && mode == NftMode::Exact {
         return Lowering::Kernel(
             "is `allow-inspect`, a provisional permit nftables cannot express \
              without skipping the deeper stages it asks to keep inspecting"
@@ -709,6 +1083,7 @@ fn nft_rule(policy: &CompiledPolicy, r: &CompiledRule, chain_dir: Direction) -> 
     }
 
     let mut lines = Vec::new();
+    let mut over_limit = Vec::new();
     for fam in [Fam::V4, Fam::V6] {
         // ICMP is an IPv4 protocol and ICMPv6 an IPv6 one; the other family's
         // line would be a rule no packet can hit.
@@ -790,18 +1165,19 @@ fn nft_rule(policy: &CompiledPolicy, r: &CompiledRule, chain_dir: Direction) -> 
         // produced it. Logged *allows* are deliberately not lowered to a log
         // statement: nf_log on every accepted packet floods the ring buffer,
         // and the kernel module's own sink is where that firehose belongs.
-        let log = match r.effective_action() {
+        let log = match action {
             Action::Alert => Some(log_statement("alert", &r.name)),
             Action::Deny if r.log => Some(log_statement("deny", &r.name)),
             _ => None,
         };
-        let verdict = match r.effective_action() {
-            Action::Allow | Action::AllowInspect => Some("accept"),
-            Action::Deny => Some("drop"),
+        let verdict = match action {
+            Action::Allow => Some("accept".to_string()),
+            Action::AllowInspect => Some(format!("goto {}", after_chain(chain_dir, r.layer))),
+            Action::Deny => Some("drop".to_string()),
             // An alert observes and lets evaluation continue; the log
             // statement above is the whole of it.
             Action::Alert => None,
-            Action::Continue => Some("continue"),
+            Action::Continue => Some("continue".to_string()),
         };
         if let Some(log) = log {
             parts.push(log);
@@ -812,7 +1188,10 @@ fn nft_rule(policy: &CompiledPolicy, r: &CompiledRule, chain_dir: Direction) -> 
         // SYN-flood and brute-force dampening, enforced in the kernel's own
         // conntrack path with no module involvement.
         if let Some(rl) = &r.rate_limit {
-            if matches!(r.effective_action(), Action::Allow | Action::AllowInspect) {
+            let throttles = matches!(action, Action::Allow | Action::AllowInspect);
+            if throttles && rl.per_source {
+                over_limit.push(source_limit_line(r, rl, fam, &parts));
+            } else if throttles {
                 let mut limit = format!("ct state new limit rate {}/{}", rl.rate, rl.per.as_nft());
                 if rl.burst > 0 {
                     let _ = write!(limit, " burst {} packets", rl.burst);
@@ -821,7 +1200,7 @@ fn nft_rule(policy: &CompiledPolicy, r: &CompiledRule, chain_dir: Direction) -> 
             }
         }
         if let Some(v) = verdict {
-            parts.push(v.to_string());
+            parts.push(v);
         }
         parts.push(format!("comment \"{}\"", nft_quoted(&r.name)));
         lines.push(parts.join(" ").trim().to_string());
@@ -835,7 +1214,46 @@ fn nft_rule(policy: &CompiledPolicy, r: &CompiledRule, chain_dir: Direction) -> 
             "combines predicates whose address families never intersect".into(),
         );
     }
-    Lowering::Lines(lines)
+    over_limit.append(&mut lines);
+    Lowering::Lines(over_limit)
+}
+
+/// Whether no stage after `r`'s own ever looks at the traffic `r` matches.
+fn inspection_never_runs(r: &CompiledRule) -> bool {
+    matches!(r.protocol, Protocol::Icmp | Protocol::IcmpV6) && r.layer != Layer::Perimeter
+}
+
+/// The line in front of a `per_source` rate-limited permit: drop new connections
+/// from a source that is over its own budget.
+///
+/// Written as "drop what exceeds" rather than "accept what fits" on purpose. If
+/// the kernel cannot track another source (the set is full), the statement does
+/// not match and the connection goes on to the permit below — a limit that fails
+/// open for one service, instead of one that locks its owner out under a flood.
+/// IPv6 sources are grouped by /64, the smallest block a single customer holds.
+fn source_limit_line(r: &CompiledRule, rl: &RateLimit, fam: Fam, matchers: &[String]) -> String {
+    let (set, key) = match fam {
+        Fam::V4 => ("v4", "ip saddr"),
+        Fam::V6 => ("v6", "ip6 saddr & ffff:ffff:ffff:ffff::"),
+    };
+    let burst = if rl.burst > 0 {
+        format!(" burst {} packets", rl.burst)
+    } else {
+        String::new()
+    };
+    let mut line = matchers.join(" ");
+    let _ = write!(
+        line,
+        " ct state new add @{} {{ {key} limit rate over {}/{}{burst} }}",
+        source_limit_set(r, set),
+        rl.rate,
+        rl.per.as_nft(),
+    );
+    if r.log {
+        let _ = write!(line, " {}", log_statement("deny", &r.name));
+    }
+    let _ = write!(line, " drop comment \"{}\"", nft_quoted(&r.name));
+    line.trim().to_string()
 }
 
 /// The kernel-log prefix for a logged deny or alert:
@@ -1329,6 +1747,87 @@ mod tests {
     }
 
     #[test]
+    fn a_default_deny_policy_admits_replies_and_a_default_allow_one_needs_no_help() {
+        let mut allow = header_rule(1, "ssh-in", 10, Direction::Inbound);
+        allow.action = Action::Allow;
+        let mut p = build(vec![allow.clone()]);
+        let replies = format!("ct state established,related accept comment \"{REPLIES_RULE}\"");
+        // First in both chains: a reply travels the other way.
+        assert_eq!(nft_artifact(&p).matches(&replies).count(), 2);
+        p.default_action = Decision::Allow;
+        assert!(!nft_artifact(&p).contains("established"));
+
+        // One line covers a whole chain, so one stateless permit rules it out.
+        allow.stateful = false;
+        assert!(!nft_artifact(&build(vec![allow])).contains("established"));
+    }
+
+    #[test]
+    fn the_ruleset_replaces_the_table_instead_of_adding_to_it() {
+        let nft = nft_artifact(&build(vec![header_rule(1, "a", 10, Direction::Any)]));
+        let at = |s: &str| {
+            nft.find(s)
+                .unwrap_or_else(|| panic!("{s:?} missing:\n{nft}"))
+        };
+        assert!(at("\nadd table inet ufw\n") < at("\ndelete table inet ufw\n"));
+        assert!(at("\ndelete table inet ufw\n") < at("\ntable inet ufw {"));
+    }
+
+    #[test]
+    fn a_per_source_limit_drops_the_excess_and_accepts_the_rest() {
+        let mut r = header_rule(7, "ssh-in", 10, Direction::Inbound);
+        r.action = Action::Allow;
+        r.rate_limit = Some(RateLimit {
+            rate: 10,
+            per: RatePer::Minute,
+            burst: 5,
+            per_source: true,
+        });
+        let nft = nft_artifact(&build(vec![r]));
+        for line in [
+            "set limit_00000007_v4 {",
+            "ct state new add @limit_00000007_v4 { ip saddr limit rate over 10/minute burst 5 \
+             packets } log prefix \"ufw#deny#ssh-in \" drop comment \"ssh-in\"",
+            "ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 10/minute",
+        ] {
+            assert!(nft.contains(line), "{line}\n---\n{nft}");
+        }
+        // One accept, after both families' drops.
+        let accept = "tcp dport { 23 } accept comment \"ssh-in\"";
+        assert_eq!(nft.matches(accept).count(), 1, "{nft}");
+        assert!(nft.rfind("limit rate over") < nft.find(accept));
+    }
+
+    #[test]
+    fn packet_only_mode_still_honours_a_deeper_header_deny() {
+        // The permit is provisional, so it may not skip a deny in a later stage
+        // just because the inspection in between is unavailable.
+        let mut ai = header_rule(1, "inspect-web", 10, Direction::Inbound);
+        ai.action = Action::AllowInspect;
+        ai.dest_ports = PortMatch::default();
+        let mut deny = header_rule(2, "deeper", 10, Direction::Inbound);
+        deny.layer = Layer::Stream;
+        let nft = nft_ruleset(&build(vec![ai, deny]), NftMode::PacketOnly);
+        assert!(
+            nft.contains("goto input_after_packet comment \"inspect-web\""),
+            "{nft}"
+        );
+        let after = &nft[nft.find("chain input_after_packet {").expect("the chain")..];
+        assert!(after.find("drop comment \"deeper\"") < after.find("accept comment"));
+    }
+
+    #[test]
+    fn icmp_has_no_deeper_stage_so_its_provisional_permit_is_final() {
+        let mut r = header_rule(1, "ping", 10, Direction::Any);
+        r.action = Action::AllowInspect;
+        r.protocol = Protocol::Icmp;
+        r.dest_ports = PortMatch::default();
+        let p = build(vec![r]);
+        assert!(nft_artifact(&p).contains("meta l4proto 1 accept comment \"ping\""));
+        assert_eq!(nft_losses(&p), []);
+    }
+
+    #[test]
     fn a_rate_limited_allow_emits_a_native_nft_limit_statement() {
         let mut r = header_rule(1, "ssh-in", 10, Direction::Inbound);
         r.action = Action::Allow;
@@ -1336,6 +1835,7 @@ mod tests {
             rate: 20,
             per: RatePer::Minute,
             burst: 5,
+            per_source: false,
         });
         let nft = nft_artifact(&build(vec![r]));
         assert!(
@@ -1352,6 +1852,7 @@ mod tests {
             rate: 200,
             per: RatePer::Second,
             burst: 0,
+            per_source: false,
         });
         let nft = nft_artifact(&build(vec![r]));
         assert!(

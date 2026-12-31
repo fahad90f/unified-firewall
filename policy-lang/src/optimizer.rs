@@ -1078,6 +1078,7 @@ mod tests {
             rate: 50,
             per: RatePer::Second,
             burst: 0,
+            per_source: false,
         });
         assert!(
             !is_ebpf_expressible(&r),

@@ -226,6 +226,7 @@ pub struct RateLimit {
     pub rate: Option<Spanned<String>>,
     pub per: Option<Spanned<String>>,
     pub burst: Option<Spanned<String>>,
+    pub per_source: Option<Spanned<String>>,
 }
 
 /// A recurring time window during which a rule is active.
@@ -379,6 +380,7 @@ pub fn retarget_spans(doc: &mut PolicyDocument, to: Span) {
             scalar(&mut rl.rate, to);
             scalar(&mut rl.per, to);
             scalar(&mut rl.burst, to);
+            scalar(&mut rl.per_source, to);
         }
     }
 }
@@ -465,7 +467,7 @@ pub const DPI_KEYS: &[&str] = &["signatures", "protocols", "protocol", "on_match
 
 pub const SCHEDULE_KEYS: &[&str] = &["days", "start", "end"];
 
-pub const RATE_LIMIT_KEYS: &[&str] = &["rate", "per", "burst"];
+pub const RATE_LIMIT_KEYS: &[&str] = &["rate", "per", "burst", "per_source"];
 
 pub const NETWORK_PROFILE_KEYS: &[&str] = &[
     "internal",

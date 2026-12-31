@@ -1,0 +1,200 @@
+# Web server behind a proxy (Cloudflare), for a real Linux VPS.
+#
+# For a host that runs a web server such as Caddy, applications, and a database
+# that only those applications use, with Cloudflare in front of the site.
+#
+# Unlike `web_server.yaml`, every rule here is one nftables can express, so
+# `ufw-nft apply` loads all of it and the kernel module is not needed. The other
+# file is a worked example for the module; this one is meant to be applied.
+#
+# What gets through:
+#
+#   in    80 and 443, only from Cloudflare's address ranges
+#         SSH (22) from anywhere, at most 10 new connections a minute per address
+#         ping
+#   out   DNS, NTP, HTTPS, and HTTP (package mirrors)
+#   both  everything on the loopback interface, and replies to all of the above
+#
+# Everything else is dropped. PostgreSQL, Redis and the applications' own ports
+# are not listed anywhere, which is what keeps them unreachable from outside.
+#
+# Before you apply it:
+#
+#   * SSH on another port, or through a VPN? Change `ssh` below. `apply` checks
+#     the logins that are open right now and refuses to cut one off, and it runs
+#     this policy on trial until you type `ufw-nft confirm`.
+#   * Does the site send mail, or talk to a database on another host? Add an
+#     outbound rule for it, or it will be dropped.
+#   * A visitor who bypasses Cloudflare is dropped, and so is an uptime check
+#     that connects to the server's own address.
+#   * Another firewall on the host (the distribution's ufw, fail2ban, Docker)
+#     keeps its own rules. A packet must be accepted by all of them.
+
+version: 1
+
+metadata:
+  name: web-server-behind-proxy
+  description: "A public site reached only through its proxy: no kernel module needed"
+  revision: 1
+  author: security-engineering
+
+defaults:
+  action: deny
+  log: true
+  priority: 1000
+  stateful: true
+
+address_groups:
+  # Cloudflare's published ranges, as returned by its API (GET /ips) on
+  # 2026-12-31. They change rarely, but they do change: compare them with
+  # https://www.cloudflare.com/ips/ now and then. A missing range shows up as
+  # some visitors getting error 522. For another proxy, put its ranges here.
+  proxy:
+    - 173.245.48.0/20
+    - 103.21.244.0/22
+    - 103.22.200.0/22
+    - 103.31.4.0/22
+    - 141.101.64.0/18
+    - 108.162.192.0/18
+    - 190.93.240.0/20
+    - 188.114.96.0/20
+    - 197.234.240.0/22
+    - 198.41.128.0/17
+    - 162.158.0.0/15
+    - 104.16.0.0/13
+    - 104.24.0.0/14
+    - 172.64.0.0/13
+    - 131.0.72.0/22
+    - 2400:cb00::/32
+    - 2606:4700::/32
+    - 2803:f800::/32
+    - 2405:b500::/32
+    - 2405:8100::/32
+    - 2a06:98c0::/29
+    - 2c0f:f248::/32
+
+port_groups:
+  web: [80, 443]
+  ssh: [22]
+  dns: [53]
+  ntp: [123]
+
+rules:
+  # By interface, not by address: a program that connects to the server's own
+  # public address is also talking over loopback.
+  - id: allow-loopback-in
+    description: "Programs on this host talking to each other"
+    priority: 10
+    layer: packet
+    direction: inbound
+    action: allow
+    interfaces: [lo]
+
+  - id: allow-loopback-out
+    priority: 11
+    layer: packet
+    direction: outbound
+    action: allow
+    interfaces: [lo]
+
+  # Path-MTU discovery and, on IPv6, finding the router. Without them
+  # connections stall on large packets, or IPv6 stops working altogether.
+  - id: allow-icmp
+    priority: 20
+    layer: packet
+    action: allow
+    protocol: icmp
+
+  - id: allow-icmpv6
+    priority: 21
+    layer: packet
+    action: allow
+    protocol: icmpv6
+
+  # Address renewal, for hosts that get theirs from DHCP.
+  - id: allow-dhcp-client
+    priority: 30
+    layer: packet
+    direction: outbound
+    action: allow
+    protocol: udp
+    destination:
+      ports: [67, 547]
+
+  - id: allow-dhcp-reply
+    description: "Offers come from an address the host has never sent to"
+    priority: 31
+    layer: packet
+    direction: inbound
+    action: allow
+    protocol: udp
+    source:
+      ports: [67, 547]
+    destination:
+      ports: [68, 546]
+
+  - id: allow-web-from-proxy
+    description: "The site, reachable only through the proxy"
+    priority: 100
+    layer: packet
+    direction: inbound
+    action: allow
+    protocol: tcp
+    source:
+      addresses: [proxy]
+    destination:
+      ports: web
+
+  - id: allow-ssh
+    description: "SSH, with a limit on guessing that one address cannot use up for another"
+    priority: 110
+    layer: packet
+    direction: inbound
+    action: allow
+    protocol: tcp
+    destination:
+      ports: ssh
+    rate_limit:
+      rate: 10
+      per: minute
+      burst: 5
+      per_source: true
+
+  - id: allow-dns
+    priority: 200
+    layer: packet
+    direction: outbound
+    action: allow
+    protocol: udp
+    destination:
+      ports: dns
+
+  - id: allow-dns-tcp
+    description: "Answers too large for a single datagram"
+    priority: 201
+    layer: packet
+    direction: outbound
+    action: allow
+    protocol: tcp
+    destination:
+      ports: dns
+
+  - id: allow-ntp
+    description: "Certificate checks fail when the clock is wrong"
+    priority: 210
+    layer: packet
+    direction: outbound
+    action: allow
+    protocol: udp
+    destination:
+      ports: ntp
+
+  - id: allow-web-out
+    description: "Certificates, package updates, and the APIs the site calls"
+    priority: 220
+    layer: packet
+    direction: outbound
+    action: allow
+    protocol: tcp
+    destination:
+      ports: web

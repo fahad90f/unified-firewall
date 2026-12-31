@@ -31,6 +31,18 @@
  *                          a successful connect is proof the packets crossed
  *                          both the output and input hooks.
  *
+ *   netprobe serve tcp|udp ADDR PORT
+ *                          Echo server: everything received is sent back. Runs
+ *                          until killed (the lab's PID namespace does that).
+ *
+ *   netprobe talk tcp|udp SRC DST PORT [SPORT]
+ *                          Exchange several messages with an echo server, from
+ *                          a chosen source address. Exit 0 only if every reply
+ *                          arrives. This is deliberately stronger than
+ *                          `connect`: a ruleset that admits a connection's
+ *                          first packet and drops the rest completes nothing
+ *                          here, and that is a real way to lock an owner out.
+ *
  * Exit codes are the whole interface; it prints nothing on success.
  */
 #include <arpa/inet.h>
@@ -38,6 +50,7 @@
 #include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -95,7 +108,80 @@ static int probe_connect(int port) {
     return soerr == 0 ? 0 : 1;
 }
 
+static int fill(struct sockaddr_in *a, const char *ip, int port) {
+    memset(a, 0, sizeof *a);
+    a->sin_family = AF_INET;
+    a->sin_port = htons((unsigned short)port);
+    return inet_pton(AF_INET, ip, &a->sin_addr) == 1 ? 0 : -1;
+}
+
+static int serve(int tcp, const char *ip, int port) {
+    struct sockaddr_in a;
+    char buf[65536];
+    int one = 1;
+    if (fill(&a, ip, port) != 0) return 64;
+    int s = socket(AF_INET, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
+    if (s < 0) return 2;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) return 3;
+    if (!tcp) {
+        for (;;) {
+            struct sockaddr_in peer;
+            socklen_t len = sizeof peer;
+            ssize_t n = recvfrom(s, buf, sizeof buf, 0, (struct sockaddr *)&peer, &len);
+            if (n > 0) (void)!sendto(s, buf, (size_t)n, 0, (struct sockaddr *)&peer, len);
+        }
+    }
+    signal(SIGCHLD, SIG_IGN);
+    if (listen(s, 128) != 0) return 4;
+    for (;;) {
+        int c = accept(s, NULL, NULL);
+        if (c < 0) continue;
+        if (fork() == 0) {
+            ssize_t n;
+            while ((n = read(c, buf, sizeof buf)) > 0)
+                if (write(c, buf, (size_t)n) != n) break;
+            _exit(0);
+        }
+        close(c);
+    }
+}
+
+/* Several request/reply rounds, each with a deadline. 0 = all answered. */
+static int talk(int tcp, const char *src, const char *dst, int port, int sport) {
+    struct sockaddr_in a, b;
+    char buf[1000];
+    int one = 1;
+    struct timeval tv = {.tv_sec = 1, .tv_usec = 0};
+    if (fill(&a, src, sport) != 0 || fill(&b, dst, port) != 0) return 64;
+    int s = socket(AF_INET, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
+    if (s < 0) return 2;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv); /* bounds connect too */
+    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) return 3;
+    if (connect(s, (struct sockaddr *)&b, sizeof b) != 0) return 1;
+    memset(buf, 'x', sizeof buf);
+    for (int round = 0; round < 4; round++) {
+        if (send(s, buf, sizeof buf, MSG_NOSIGNAL) != (ssize_t)sizeof buf) return 1;
+        size_t got = 0;
+        while (got < sizeof buf) {
+            ssize_t n = recv(s, buf, sizeof buf - got, 0);
+            if (n <= 0) return 1;
+            got += (size_t)n;
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 5 && strcmp(argv[1], "serve") == 0) {
+        return serve(strcmp(argv[2], "tcp") == 0, argv[3], atoi(argv[4]));
+    }
+    if (argc >= 6 && strcmp(argv[1], "talk") == 0) {
+        return talk(strcmp(argv[2], "tcp") == 0, argv[3], argv[4], atoi(argv[5]),
+                    argc >= 7 ? atoi(argv[6]) : 0);
+    }
     if (argc >= 2 && strcmp(argv[1], "up") == 0) {
         return bring_lo_up();
     }
