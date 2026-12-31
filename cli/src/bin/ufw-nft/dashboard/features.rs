@@ -259,7 +259,7 @@ pub fn features_json(mtls_client: bool) -> String {
         "Measured detection efficacy (full pipeline)",
         "assurance",
         "shipped",
-        "labeled-corpus CI harnesses: WAF full pipeline 89.7% catch / 0% FP on an INDEPENDENT web-attack corpus (all evasion variants caught); egress-anomaly 100% catch / 0% FP; signature pre-filter 100% recall. Honest-scope: measured against known corpora, not a claim of novel-attack coverage.",
+        "labeled-corpus CI harnesses: WAF full pipeline 27 of 29 attacks and 0 of 13 harmless requests on a small corpus of our own (all evasion variants caught); egress-anomaly 100% catch / 0% FP; signature pre-filter 100% recall. Honest-scope: measured against known corpora, not a claim of novel-attack coverage.",
         "cargo test -p ufw-daemon --test waf_efficacy -- --nocapture",
     );
     feature(

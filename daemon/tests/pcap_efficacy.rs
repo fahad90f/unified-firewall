@@ -371,7 +371,7 @@ fn measure_against_real_pcap_corpus() {
     );
     println!(
         "  (this is the honest independent-corpus number; the in-repo waf_efficacy.rs \
-         reports 89.7%/0% on an authored corpus.)"
+         reports 93.1%/0% on an authored corpus.)"
     );
     assert!(files > 0, "no mal_/ben_ prefixed pcaps found under {dir}");
 }

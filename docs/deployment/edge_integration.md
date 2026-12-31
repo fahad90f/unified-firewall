@@ -51,33 +51,95 @@ edge**, and on any plaintext HTTP the host serves directly (internal APIs,
 services, HTTP-before-redirect). They complement an edge WAF; they do not
 replace one.
 
-### `ufw-waf` — terminate TLS and inspect on the origin itself
+### `ufw-waf` behind Caddy
 
-When you want the inspection to happen on the origin **including for HTTPS**,
-the project ships a reverse-proxy WAF that terminates TLS and runs those same
-signatures against the decrypted request:
+`ufw-waf` is a small reverse proxy that runs those signatures against decrypted
+requests. It goes between the web server that terminates TLS and your
+application:
 
-```sh
-# Terminate TLS, inspect, forward clean requests to the app on :8080.
-ufw-waf --listen 0.0.0.0:8443 --backend 127.0.0.1:8080 \
-        --tls-cert /etc/tls/app.pem --tls-key /etc/tls/app.key   # needs the `tls` build
-
-# Or plaintext, sitting behind an edge that already terminated TLS.
-ufw-waf --listen 127.0.0.1:8080 --backend 127.0.0.1:9000
+```text
+visitor → Cloudflare → Caddy :443 → ufw-waf 127.0.0.1:8443 → Node 127.0.0.1:3000
 ```
 
-It **percent-decodes before matching**, so an encoded payload
-(`id=1%27%20or%201%3D1`) is caught, not evaded, and answers a match with `403`
-while forwarding clean requests untouched. It is deliberately a *minimal* proxy
-(one request per connection, bounded body, no HTTP/2) and a *signature* WAF (no
-OWASP Core Rule Set depth, no bot management) — a host-layer control to place
-beside an edge WAF, not a replacement for one. The engine is
-[`daemon/src/waf.rs`](../../daemon/src/waf.rs); it reuses the shipped signatures
-verbatim, so a rule authored once is enforced on plaintext by the kernel and on
-decrypted HTTPS here.
+**It protects only what is sent through it.** The installers therefore install it
+without starting it, and the console shows it as active only while requests from
+other machines pass through it.
 
-Put a real WAF where it can see decrypted requests — at a reverse proxy in front
-of the app. A minimal Coraza/ModSecurity reverse proxy that fronts the web
+1. Say where your application is, in `/etc/unified-firewall/waf.toml`:
+
+   ```toml
+   backend = "127.0.0.1:3000"
+   mode = "log"
+   ```
+
+2. `sudo systemctl enable --now ufw-waf`
+
+3. Send requests through it, in `/etc/caddy/Caddyfile`, then
+   `sudo systemctl reload caddy`:
+
+   ```caddyfile
+   example.com {
+       reverse_proxy 127.0.0.1:8443 127.0.0.1:3000 {
+           lb_policy first
+           lb_try_duration 2s
+           fail_duration 10s
+       }
+   }
+   ```
+
+   The first address is the WAF, the second your application. If the WAF is not
+   running, Caddy goes to the application directly: the site stays up and is not
+   inspected. If you would rather have no site than an uninspected one, leave the
+   second address and the three lines out.
+
+4. Look at `journalctl -u ufw-waf` for some days. If your own forms appear there
+   as "would block", add an exception for that path and signature. Then set
+   `mode = "block"` and restart it.
+
+To take it out again, put the application's address back into the Caddyfile and
+reload Caddy before you stop the WAF.
+
+**The visitor's address.** `CF-Connecting-IP` and `X-Forwarded-For` can be written
+by anybody, so they are believed only when they come from an address in
+`trusted_proxies`. The shipped list has loopback, for Caddy, and Cloudflare's
+ranges. From anybody else these headers are removed before your application sees
+them. Your application gets `X-Forwarded-For` with one more entry than before,
+`127.0.0.1`; in Express, `app.set("trust proxy", ["loopback", …Cloudflare's
+ranges])` handles that, and a fixed number of hops has to be one higher.
+
+**What it does with a request**
+
+- Requests that two programs could read in two ways are refused, in both modes:
+  `Content-Length` together with `Transfer-Encoding`, repeated or malformed
+  lengths, folded headers, bare line feeds and the like.
+- The headers and the first 64 KB of the body are inspected before the application
+  hears of the request. The rest of an upload, and every response, is passed on as
+  it arrives. Server-sent events and WebSockets work.
+- 1024 connections at the same time, 10 seconds for the headers. Both can be
+  changed in `waf.toml`.
+
+**What it does not see**
+
+- the contents of uploaded files, and anything after the first 64 KB of a body;
+- compressed request bodies, JSON escapes such as `\u0027`, and WebSocket messages;
+- attacks that no signature describes. It is a *signature* WAF without the depth
+  of the OWASP Core Rule Set and without bot management: something to have beside
+  an edge WAF, not instead of one.
+
+Without a web server in front of it, a build with `--features tls` can terminate
+TLS itself: set `tls_cert` and `tls_key`. It speaks HTTP/1.1 only. Do not expose it
+in plaintext.
+
+The engine is [`daemon/src/waf.rs`](../../daemon/src/waf.rs), the proxy
+[`daemon/src/waf_proxy.rs`](../../daemon/src/waf_proxy.rs). The tests are in
+[`daemon/tests/waf_proxy.rs`](../../daemon/tests/waf_proxy.rs); they use a small
+application of their own. The Caddy configuration above was tried by hand with
+Caddy 2.6.2 and Node 22, CI does not repeat that.
+
+### Another WAF
+
+For a full rule set, put a real WAF where it can see decrypted requests — at a
+reverse proxy in front of the app. A minimal Coraza/ModSecurity reverse proxy that fronts the web
 server the policy protects:
 
 ```nginx

@@ -15,8 +15,10 @@
 #   4. writes a monitor-mode daemon config (with the behavioral-detection suite
 #      on: egress-anomaly, port-scan/sweep, C2-beaconing, credential brute-force,
 #      DNS-tunnel — all alert-only) and installs systemd units for the firewall
-#      policy, the daemon, the WAF and the dashboard, then enables and starts
-#      them — so everything comes back automatically on every boot
+#      policy, the daemon and the dashboard, then enables and starts them — so
+#      they come back automatically on every boot. The WAF is installed but NOT
+#      started: it protects only what your web server sends through it, see
+#      docs/deployment/edge_integration.md
 #   5. loads a safe activation policy (default-ALLOW with a rate cap), so the
 #      packet-filter, rate-limiting and attack-surface layers are live too. The
 #      policy is reloaded at boot by firewall-policy.service (nftables rules do
@@ -31,7 +33,7 @@
 # that lists every one of these capabilities and its LIVE status on this host.
 #
 # Safety: the daemon starts in MONITOR mode (it observes and logs, it does not
-# block), the WAF binds LOOPBACK only, and the loaded policy permits by default
+# block), the WAF is not started, and the loaded policy permits by default
 # — denying only the never-legitimate protocols (telnet/FTP, SMB egress, bogons,
 # inbound RDP). Nothing here can lock you out of your own machine. Going to real
 # enforcement is one deliberate step, printed at the end.
@@ -60,6 +62,8 @@ if [ "${1:-}" = "--uninstall" ]; then
     if have_systemd; then
         systemctl disable --now ufw-license-check.timer 2>/dev/null || true
         systemctl disable --now ufw-daemon.service ufw-waf.service ufw-nft.service firewall-policy.service 2>/dev/null || true
+        rm -f "$UNIT_DIR/ufw-waf.service.d/10-earlier-version.conf"
+        rmdir "$UNIT_DIR/ufw-waf.service.d" 2>/dev/null || true
         rm -f "$UNIT_DIR/ufw-daemon.service" "$UNIT_DIR/ufw-waf.service" \
               "$UNIT_DIR/ufw-nft.service" "$UNIT_DIR/firewall-policy.service" \
               "$UNIT_DIR/ufw-license-check.service" "$UNIT_DIR/ufw-license-check.timer"
@@ -175,6 +179,11 @@ if [ ! -s "$ETC/console-token" ]; then
 fi
 [ -e "$ETC/never-block.conf" ] || \
     install -m 0644 "$HERE/build/linux/never-block.conf" "$ETC/never-block.conf"
+WAF_NEW=0
+[ -e "$ETC/waf.toml" ] || {
+    WAF_NEW=1
+    install -m 0644 "$HERE/build/linux/waf.toml" "$ETC/waf.toml"
+}
 
 # --- Kernel module (identity-aware + DPI ENFORCEMENT) via DKMS -------------
 # The packet layer (nftables) works without this; the module only adds the
@@ -227,7 +236,7 @@ else
 fi
 
 if have_systemd; then
-    echo "==> installing systemd services (firewall policy, daemon, WAF, dashboard)"
+    echo "==> installing systemd services (firewall policy, daemon, dashboard; the WAF stays off)"
     install -m 0644 "$HERE/build/linux/firewall-policy.service" "$UNIT_DIR/firewall-policy.service"
     install -m 0644 "$HERE/build/linux/ufw-daemon.service"      "$UNIT_DIR/ufw-daemon.service"
     install -m 0644 "$HERE/build/linux/ufw-waf.service"         "$UNIT_DIR/ufw-waf.service"
@@ -243,8 +252,27 @@ if have_systemd; then
     echo "==> enabling everything on boot and starting it now"
     systemctl enable --now firewall-policy.service || echo "   (firewall-policy did not apply — is nftables installed? journalctl -u firewall-policy)"
     systemctl enable --now ufw-daemon.service      || echo "   (ufw-daemon did not start — check: journalctl -u ufw-daemon)"
-    systemctl enable --now ufw-waf.service         || echo "   (ufw-waf did not start — check: journalctl -u ufw-waf)"
     systemctl enable --now ufw-nft.service         || echo "   (dashboard did not start — check: journalctl -u ufw-nft)"
+    # The WAF is not enabled here. One that an operator has enabled is restarted,
+    # for the new program. Earlier versions started one in front of nothing: that
+    # one is turned off, unless a web server here does send requests to it.
+    if systemctl is-enabled --quiet ufw-waf.service 2>/dev/null; then
+        if [ "$WAF_NEW" = 0 ]; then
+            systemctl try-restart ufw-waf.service || true
+        elif grep -rqs ':8443' /etc/caddy /etc/nginx /etc/apache2 /etc/haproxy; then
+            install -d "$UNIT_DIR/ufw-waf.service.d"
+            printf '[Service]\nExecStart=\nExecStart=%s --listen 127.0.0.1:8443 --backend 127.0.0.1:80 --mode block --sig-dir %s\n' \
+                "$BIN/ufw-waf" "$SIG_DST" > "$UNIT_DIR/ufw-waf.service.d/10-earlier-version.conf"
+            systemctl daemon-reload || true
+            systemctl restart ufw-waf.service || true
+            echo "   the WAF keeps its earlier settings, because your web server mentions port 8443"
+            echo "   (to use $ETC/waf.toml instead: remove $UNIT_DIR/ufw-waf.service.d)"
+        else
+            systemctl disable --now ufw-waf.service 2>/dev/null || true
+            rm -f "$STATE_DIR/ufw-waf-status.json"
+            echo "   turned off the WAF that an earlier version had started: no traffic went through it"
+        fi
+    fi
     # Arm the periodic license re-check only when licensing is enabled. It caches
     # a signed verdict with an offline grace window and reverts enforcement if the
     # key lapses — pointless (and noisy) when there is no license to check.
@@ -252,11 +280,10 @@ if have_systemd; then
         systemctl enable --now ufw-license-check.timer || echo "   (license-check timer did not start — check: journalctl -u ufw-license-check)"
         echo "   licensing re-check armed (every 6h; reverts enforcement if the key lapses)"
     fi
-    echo "   on every boot from now on: the firewall policy reloads and the daemon, WAF and dashboard start automatically"
+    echo "   on every boot from now on: the firewall policy reloads and the daemon and dashboard start automatically"
 else
-    echo "==> no systemd detected — starting daemon + WAF in the background"
+    echo "==> no systemd detected — starting the daemon in the background"
     ( "$BIN/ufw-daemon" --config "$CONFIG" >/dev/null 2>&1 & ) || true
-    ( "$BIN/ufw-waf" --listen 127.0.0.1:8443 --backend 127.0.0.1:80 --sig-dir "$SIG_DST" >/dev/null 2>&1 & ) || true
     echo "==> loading the activation policy (default-allow + a rate cap; nothing legitimate is blocked)"
     if "$BIN/ufw-nft" apply "$POLICY_DST/base/monitor_baseline.yaml" >/dev/null 2>&1; then
         echo "   loaded: packet-filter, rate-limiting and attack-surface layers are now live"
@@ -271,11 +298,14 @@ sleep 4
 echo
 echo "installed and running. Layer status:"
 if nft list table inet ufw >/dev/null 2>&1; then echo "  [live]  packet filter (nftables table inet ufw)"; else echo "  [down]  packet filter — is nftables installed?"; fi
-for f in "$STATE_DIR/ufw-daemon-status.json:daemon (DPI, egress anomaly, port-scan, C2 beaconing, brute-force, DNS-tunnel, correlation, fleet)" \
-         "$STATE_DIR/ufw-waf-status.json:WAF"; do
-    path="${f%%:*}"; label="${f#*:}"
-    if [ -f "$path" ]; then echo "  [live]  $label"; else echo "  [down]  $label — check its service logs"; fi
-done
+label="daemon (DPI, egress anomaly, port-scan, C2 beaconing, brute-force, DNS-tunnel, correlation, fleet)"
+if [ -f "$STATE_DIR/ufw-daemon-status.json" ]; then echo "  [live]  $label"; else echo "  [down]  $label — check its service logs"; fi
+if have_systemd && systemctl is-active --quiet ufw-waf.service; then
+    echo "  [run]   WAF — protects what your web server sends through it; the console shows whether anything is"
+else
+    echo "  [off]   WAF — not started: your web server has to send requests through it first"
+    echo "          settings: $ETC/waf.toml   how to: docs/deployment/edge_integration.md"
+fi
 if have_systemd; then
     if systemctl is-active --quiet ufw-nft.service; then echo "  [live]  dashboard — http://127.0.0.1:8787 (already running)"; else echo "  [down]  dashboard — check: journalctl -u ufw-nft"; fi
 fi

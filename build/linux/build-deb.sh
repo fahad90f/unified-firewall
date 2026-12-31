@@ -170,6 +170,7 @@ CONF
 # Not world-readable: secrets are meant to be written into it.
 chmod 0600 "$STAGE/etc/unified-firewall/daemon.toml"
 install -m 0644 "$ROOT/build/linux/never-block.conf" "$STAGE/etc/unified-firewall/never-block.conf"
+install -m 0644 "$ROOT/build/linux/waf.toml" "$STAGE/etc/unified-firewall/waf.toml"
 
 # Licensing config as a conffile. Installing it turns licensing ON: `ufw-nft
 # apply` (enforcement) then requires an activated key on this machine. Monitor
@@ -350,6 +351,7 @@ cat > "$STAGE/DEBIAN/conffiles" <<'CONFF'
 /etc/unified-firewall/daemon.toml
 /etc/unified-firewall/license.conf
 /etc/unified-firewall/never-block.conf
+/etc/unified-firewall/waf.toml
 CONFF
 
 # postinst: seed /etc, enable + start services (monitor-safe).
@@ -374,10 +376,28 @@ install -d -m 0750 /var/lib/unified-firewall
 
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true
-    for s in firewall-policy ufw-daemon ufw-waf ufw-nft; do
+    # Not the WAF: it protects only what a web server sends through it. Your
+    # settings are in waf.toml; then `systemctl enable --now ufw-waf`.
+    for s in firewall-policy ufw-daemon ufw-nft; do
         systemctl enable --now "$s.service" >/dev/null 2>&1 || \
             echo "note: $s.service did not start — check: journalctl -u $s"
     done
+    if [ -n "${2:-}" ]; then
+        # An upgrade: whatever is running, runs the new program from now on.
+        systemctl try-restart ufw-daemon.service ufw-nft.service ufw-waf.service || true
+        # Up to 0.1.2 the WAF was started in front of nothing, and removing that
+        # package has turned it off. A web server that does use it needs it back.
+        if dpkg --compare-versions "$2" le 0.1.2 && \
+           ! systemctl is-enabled --quiet ufw-waf.service 2>/dev/null && \
+           grep -rqs ':8443' /etc/caddy /etc/nginx /etc/apache2 /etc/haproxy; then
+            install -d /etc/systemd/system/ufw-waf.service.d
+            printf '[Service]\nExecStart=\nExecStart=/usr/bin/ufw-waf --listen 127.0.0.1:8443 --backend 127.0.0.1:80 --mode block --sig-dir /etc/unified-firewall/sig-rules\n' \
+                > /etc/systemd/system/ufw-waf.service.d/10-earlier-version.conf
+            systemctl daemon-reload || true
+            systemctl enable --now ufw-waf.service || true
+            echo "The WAF keeps its earlier settings, because your web server mentions port 8443."
+        fi
+    fi
     # Periodic license re-check (reverts enforcement if the key lapses).
     systemctl enable --now ufw-license-check.timer >/dev/null 2>&1 || \
         echo "note: ufw-license-check.timer did not start — check: journalctl -u ufw-license-check"
@@ -420,6 +440,8 @@ chmod 0755 "$STAGE/DEBIAN/postinst"
 cat > "$STAGE/DEBIAN/prerm" <<'PRE'
 #!/bin/sh
 set -e
+# During an upgrade everything keeps running, the rules above all.
+[ "$1" != "upgrade" ] || exit 0
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now ufw-license-check.timer >/dev/null 2>&1 || true
     for s in ufw-nft ufw-waf ufw-daemon firewall-policy; do
@@ -445,6 +467,8 @@ cat > "$STAGE/DEBIAN/postrm" <<'PRM'
 set -e
 if [ "$1" = "purge" ]; then
     rm -rf /etc/unified-firewall /var/lib/unified-firewall
+    rm -f /etc/systemd/system/ufw-waf.service.d/10-earlier-version.conf
+    rmdir /etc/systemd/system/ufw-waf.service.d 2>/dev/null || true
 fi
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true

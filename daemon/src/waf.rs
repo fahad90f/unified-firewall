@@ -14,15 +14,28 @@
 //! same conjunction the kernel evaluates — and the engine reports the
 //! highest-severity match so a caller can decide by severity.
 //!
-//! What it is not: a full WAF. There is no request normalization, no OWASP Core
-//! Rule Set, no virtual patching or bot management. It is signature detection on
-//! decrypted traffic — the piece a host firewall can genuinely provide — meant
-//! to sit *beside* a dedicated edge WAF, not replace it.
+//! The kernel can only ask whether some bytes occur in the first few kilobytes of
+//! a request. Here the whole head and the first part of the body are at hand, and
+//! a wrong answer turns a visitor away, so two things differ from the wire:
+//!
+//! * **Where a signature looks.** Browsers write every line break of a text field
+//!   as `%0D%0A`, so that sequence means header injection in an address and
+//!   nothing in a form. File uploads contain every short pattern by chance and
+//!   are not searched. See [`scope`] and [`body_texts`].
+//! * **A second look** at patterns that ordinary text can contain, such as the
+//!   words "union" and "select". See [`confirmed`].
+//!
+//! What it is not: a full WAF. There is no OWASP Core Rule Set, no virtual
+//! patching or bot management, it does not look into compressed bodies, uploaded
+//! files, JSON escapes such as `\u0027`, or WebSocket messages. It is signature
+//! detection on decrypted traffic — the piece a host firewall can genuinely
+//! provide — meant to sit *beside* a dedicated edge WAF, not replace it.
 
 use std::sync::Arc;
 
 use crate::automaton;
-use crate::signatures::{CompareOp, Condition, Field, Severity, SignatureSet};
+use crate::http1::{Framing, Request};
+use crate::signatures::{CompareOp, Condition, Field, Severity, Signature, SignatureSet};
 use ufw_shared::policy_types::L7Protocol;
 
 /// Facts extracted from an HTTP request, mirroring the fields the decoder
@@ -109,6 +122,8 @@ pub struct WafHit {
     pub signature: String,
     pub severity: Severity,
     pub description: String,
+    /// The part of the request it was found in: address, headers or body.
+    pub place: &'static str,
 }
 
 /// Runs the shipped signatures against decrypted HTTP requests.
@@ -137,33 +152,61 @@ impl WafEngine {
     /// the request, if any. Only `http` signatures are considered — this is a
     /// web inspector.
     pub fn inspect(&self, request: &[u8]) -> Option<WafHit> {
-        let facts = parse_facts(request);
-        // Normalize once: an attacker percent-encodes `' or 1=1` to evade a
-        // raw-byte match, so content conditions are checked against the decoded
-        // form as well as the original (a signature that deliberately targets an
-        // encoded sequence still matches the original).
-        let normalized = percent_decode(request);
+        let head_end = find_subslice(request, b"\r\n\r\n").map_or(request.len(), |i| i + 4);
+        let (head, body) = request.split_at(head_end);
+        self.look(head, body, parse_facts(request), |_| false)
+    }
+
+    /// The same for a request the proxy has parsed, of whose body only `start`
+    /// has arrived yet. Only matches at or above the block threshold count, and
+    /// none that `skip` names.
+    pub fn judge(
+        &self,
+        request: &Request,
+        start: &[u8],
+        skip: impl Fn(&str) -> bool,
+    ) -> Option<WafHit> {
+        let mut raw = [request.method.as_bytes(), &request.target, b"HTTP/1.1"].join(&b' ');
+        for (name, value) in &request.headers {
+            raw.extend_from_slice(b"\r\n");
+            raw.extend_from_slice(name.as_bytes());
+            raw.extend_from_slice(b": ");
+            raw.extend_from_slice(value);
+        }
+        raw.extend_from_slice(b"\r\n\r\n");
+        let head_end = raw.len();
+        raw.extend_from_slice(start);
+        let mut facts = parse_facts(&raw);
+        if let Framing::Length(n) = request.framing {
+            facts.body_length = n;
+        }
+        self.look(&raw[..head_end], start, facts, |s| {
+            s.severity < self.block_at || skip(&s.name)
+        })
+    }
+
+    fn look(
+        &self,
+        head: &[u8],
+        body: &[u8],
+        facts: HttpFacts,
+        skip: impl Fn(&Signature) -> bool,
+    ) -> Option<WafHit> {
+        let texts = Texts::of(head, body);
         let mut best: Option<WafHit> = None;
         for sig in self.set.signatures.values() {
-            if sig.protocol != L7Protocol::Http {
-                continue;
-            }
-            if !sig
-                .conditions
-                .iter()
-                .all(|c| condition_holds(c, request, &normalized, &facts))
+            if sig.protocol != L7Protocol::Http
+                || best.as_ref().is_some_and(|b| b.severity >= sig.severity)
+                || skip(sig)
             {
                 continue;
             }
-            let better = best
-                .as_ref()
-                .map(|b| sig.severity > b.severity)
-                .unwrap_or(true);
-            if better {
+            if let Some(place) = texts.match_signature(sig, &facts) {
                 best = Some(WafHit {
                     signature: sig.name.clone(),
                     severity: sig.severity,
                     description: sig.description.clone(),
+                    place,
                 });
             }
         }
@@ -177,27 +220,378 @@ impl WafEngine {
     }
 }
 
-fn condition_holds(c: &Condition, request: &[u8], normalized: &[u8], facts: &HttpFacts) -> bool {
-    match c {
-        Condition::Content {
-            pattern,
-            offset,
-            depth,
-            nocase,
-        } => {
-            automaton::naive_contains(pattern, *nocase, request, *offset, *depth)
-                || automaton::naive_contains(pattern, *nocase, normalized, *offset, *depth)
-        }
-        Condition::Field { field, op, value } => match fact_for(*field, facts) {
-            Some(actual) => compare(actual, *op, *value),
-            // A field this minimal parser does not extract cannot be asserted;
-            // treat it as unmet rather than risk a false block.
-            None => false,
-        },
-        // Entropy conditions do not appear in the web signature set; a WAF that
-        // guessed at them would only add false positives.
-        Condition::Entropy { .. } => false,
+/// Where a signature is meaningful in a request that has been taken apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Everywhere,
+    /// The name of a file that must not be served. In a text it is just a name.
+    Address,
+    /// An encoded byte that only matters where it is about to be decoded. In a
+    /// form the encoding is how the browser writes a line break.
+    AddressAndHeaders,
+    /// Not decided here.
+    Nowhere,
+}
+
+fn scope(signature: &str) -> Scope {
+    match signature {
+        "web-dotenv-probe" | "web-git-directory-probe" => Scope::Address,
+        "web-crlf-header-injection" | "web-null-byte-injection" => Scope::AddressAndHeaders,
+        // "A POST large enough to be a data transfer" is about data leaving the
+        // machine. Towards a website it is a photo.
+        "http-exploit-post" => Scope::Nowhere,
+        _ => Scope::Everywhere,
     }
+}
+
+/// The places to look in, each as it was sent and as the application will read
+/// it. The second is left out where it would be the same.
+struct Texts {
+    address: Vec<Vec<u8>>,
+    head: Vec<Vec<u8>>,
+    body: Vec<Vec<u8>>,
+    /// The beginning of the body whatever it is, for file-format signatures.
+    body_start: Vec<u8>,
+    json: bool,
+}
+
+impl Texts {
+    fn of(head: &[u8], body: &[u8]) -> Texts {
+        let first = head.split(|b| *b == b'\n').next().unwrap_or(head);
+        let first = trim_cr(first);
+        let from = first.iter().position(|b| *b == b' ').map_or(0, |i| i + 1);
+        let to = first
+            .iter()
+            .rposition(|b| *b == b' ')
+            .unwrap_or(first.len());
+        let address = &first[from..to.max(from)];
+        let kind = header(head, b"content-type:").unwrap_or(b"");
+        Texts {
+            address: both(address),
+            head: both(head),
+            body: body_texts(kind, body),
+            json: find_subslice(&kind.to_ascii_lowercase(), b"json").is_some(),
+            body_start: if kind.to_ascii_lowercase().starts_with(b"multipart/") {
+                Vec::new() // it starts with a boundary, not with a file
+            } else {
+                body[..body.len().min(START)].to_vec()
+            },
+        }
+    }
+
+    /// The place a signature matches in, if it does.
+    fn match_signature(&self, sig: &Signature, facts: &HttpFacts) -> Option<&'static str> {
+        let scope = scope(&sig.name);
+        let places: &[(&'static str, &[Vec<u8>])] = match scope {
+            Scope::Everywhere => &[
+                ("address", &self.address),
+                ("headers", &self.head),
+                ("body", &self.body),
+            ],
+            Scope::Address => &[("address", &self.address)],
+            Scope::AddressAndHeaders => &[
+                ("address", &self.address[..1]),
+                ("headers", &self.head[..1]),
+            ],
+            Scope::Nowhere => return None,
+        };
+        // For an injection that is recognised by its meaning, not its bytes.
+        if sig.name == TAUTOLOGY {
+            for (place, texts) in places {
+                if texts.iter().any(|t| always_true(&flatten(t))) {
+                    return Some(place);
+                }
+            }
+        }
+        let mut found = None;
+        for c in &sig.conditions {
+            match c {
+                Condition::Content {
+                    pattern,
+                    offset,
+                    depth,
+                    nocase,
+                } => {
+                    let in_text = |t: &[u8]| holds(pattern, *offset, *depth, *nocase, t);
+                    let place = places
+                        .iter()
+                        // An offset counts from the start of the request.
+                        .filter(|(place, _)| *offset == 0 || *place == "headers")
+                        .find(|(_, texts)| texts.iter().any(|t| in_text(t)))
+                        .map(|(place, _)| *place)
+                        .or_else(|| {
+                            let start = scope == Scope::Everywhere
+                                && *offset == 0
+                                && (1..=START as u32).contains(depth)
+                                && in_text(&self.body_start);
+                            start.then_some("body")
+                        })?;
+                    found = found.or(Some(place));
+                }
+                Condition::Field { field, op, value } => {
+                    // A field this minimal parser does not extract cannot be
+                    // asserted; treat it as unmet rather than risk a false block.
+                    if !compare(fact_for(*field, facts)?, *op, *value) {
+                        return None;
+                    }
+                }
+                // Entropy conditions do not appear in the web signature set; a WAF
+                // that guessed at them would only add false positives.
+                Condition::Entropy { .. } => return None,
+            }
+        }
+        let sure = places.iter().any(|(place, texts)| {
+            texts.iter().any(|t| {
+                confirmed(
+                    &sig.name,
+                    *place == "body",
+                    self.json && *place == "body",
+                    t,
+                )
+            })
+        });
+        // Conditions on numbers alone are about the head.
+        (found.is_none() || sure).then(|| found.unwrap_or("headers"))
+    }
+}
+
+const TAUTOLOGY: &str = "owasp-sqli-tautology";
+/// How much of a file is its signature.
+const START: usize = 256;
+
+fn both(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = vec![text.to_vec()];
+    if text.iter().any(|b| matches!(b, b'%' | b'+')) {
+        out.push(percent_decode(text));
+    }
+    out
+}
+
+/// A window of 4 KB or more is there to bound the work of a kernel that sees
+/// single packets. Kept, it would let an attacker hide behind a long cookie.
+fn holds(pattern: &[u8], offset: u32, depth: u32, nocase: bool, text: &[u8]) -> bool {
+    let depth = if depth >= 4096 { 0 } else { depth };
+    automaton::naive_contains(pattern, nocase, text, offset, depth)
+}
+
+/// What a body says, according to its type.
+fn body_texts(content_type: &[u8], body: &[u8]) -> Vec<Vec<u8>> {
+    let kind = content_type.to_ascii_lowercase();
+    let is = |what: &[u8]| find_subslice(&kind, what).is_some();
+    if body.is_empty() {
+        return Vec::new();
+    }
+    if is(b"form-urlencoded") {
+        return vec![percent_decode(body)];
+    }
+    if kind.starts_with(b"multipart/") {
+        if let Some(fields) = multipart_fields(content_type, body) {
+            return vec![fields];
+        }
+    }
+    let text = is(b"json") || is(b"xml") || is(b"text/") || is(b"graphql") || is(b"javascript");
+    // Otherwise the bytes decide and not the label, which the sender chose.
+    if !text && is_binary(body) {
+        return Vec::new();
+    }
+    both(body)
+}
+
+fn is_binary(body: &[u8]) -> bool {
+    let start = &body[..body.len().min(1024)];
+    let control = |b: &&u8| matches!(**b, 0..=8 | 11 | 12 | 14..=31 | 127);
+    start.iter().filter(control).count() * 50 > start.len()
+}
+
+/// The fields of a multipart form, and of its files only the headers. `None` if
+/// it is not clear where the parts begin.
+fn multipart_fields(content_type: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+    let lower = content_type.to_ascii_lowercase();
+    let at = find_subslice(&lower, b"boundary=")? + 9;
+    if find_subslice(&lower[at..], b"boundary").is_some() {
+        return None;
+    }
+    let value = &content_type[at..];
+    let boundary = match value.strip_prefix(b"\"") {
+        Some(quoted) => quoted.split(|b| *b == b'"').next()?,
+        None => trim_ascii(value.split(|b| *b == b';').next()?),
+    };
+    if boundary.is_empty() {
+        return None;
+    }
+    let delimiter = [b"--", boundary].concat();
+    let mut fields = Vec::new();
+    let mut rest = body;
+    find_subslice(rest, &delimiter)?;
+    while !rest.is_empty() {
+        let end = find_subslice(rest, &delimiter).unwrap_or(rest.len());
+        let part = &rest[..end];
+        let headers = find_subslice(part, b"\r\n\r\n").unwrap_or(part.len());
+        let is_file = find_subslice(&part[..headers].to_ascii_lowercase(), b"filename").is_some();
+        fields.extend_from_slice(if is_file { &part[..headers] } else { part });
+        fields.push(b'\n');
+        rest = rest.get(end + delimiter.len()..).unwrap_or_default();
+    }
+    Some(fields)
+}
+
+/// A second look at a match that ordinary text can produce.
+fn confirmed(signature: &str, in_body: bool, json: bool, text: &[u8]) -> bool {
+    let closed = |open: &[u8], close: &[u8]| is_closed(text, open, close, json);
+    match signature {
+        "web-sqli-union-select" => selects_a_union(&flatten(text)),
+        "owasp-cmdi-substitution" => closed(b"$(", b")"),
+        "web-expression-injection" => closed(b"${", b"}"),
+        "web-template-injection-braces" => closed(b"{{", b"}}"),
+        // One level up is a link in an article.
+        "http-path-traversal" if in_body => find_subslice(text, b"../../../").is_some(),
+        "http-path-traversal" => find_subslice(text, b"../").is_some(),
+        _ => true,
+    }
+}
+
+/// Whether something opened is closed again, with something in it. An opener
+/// that never is, is a password. In JSON the string it is in has to contain the
+/// end as well: `{"password":"x${9"}` has a `}`, too.
+fn is_closed(text: &[u8], open: &[u8], close: &[u8], json: bool) -> bool {
+    let mut opened = None; // where the last opener ended
+    let mut quotes = 0; // since then
+    let mut i = 0;
+    while i < text.len() {
+        if text[i..].starts_with(open) {
+            i += open.len();
+            (opened, quotes) = (Some(i), 0);
+            continue;
+        }
+        if text[i] == b'"' && (i == 0 || text[i - 1] != b'\\') {
+            quotes += 1;
+        } else if text[i..].starts_with(close) {
+            if opened.is_some_and(|start| i > start) && !(json && quotes % 2 == 1) {
+                return true;
+            }
+            opened = None;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `union select` followed by something a query has and a sentence usually does
+/// not: a value, a list, a table. Expects [`flatten`]ed text.
+fn selects_a_union(mut text: &[u8]) -> bool {
+    while let Some(i) = find_subslice(text, b"union") {
+        text = &text[i + 5..];
+        let mut rest = &text[text.iter().take_while(|b| matches!(b, b' ' | b'(')).count()..];
+        for word in [&b"all "[..], b"distinct "] {
+            rest = rest.strip_prefix(word).unwrap_or(rest);
+        }
+        let Some(what) = rest.strip_prefix(b"select") else {
+            continue;
+        };
+        let what = &what[..what.len().min(200)];
+        let first = what.iter().find(|b| **b != b' ');
+        if first.is_some_and(|b| b.is_ascii_digit() || b"'\"(@*-~+.`".contains(b))
+            || [&b" null"[..], b",", b" from ", b"--", b"#", b"("]
+                .iter()
+                .any(|sign| find_subslice(what, sign).is_some())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lower case, with comments and runs of white space as one space, the way a
+/// database reads it. Backslashes, which JSON puts before quotes, are dropped.
+fn flatten(text: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(text.len());
+    let last_end = text.windows(2).rposition(|w| w == b"*/").unwrap_or(0);
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let blank = if rest.starts_with(b"/*!") {
+            // MySQL runs what is inside: `/*!50000union*/`.
+            3 + rest[3..].iter().take_while(|b| b.is_ascii_digit()).count()
+        } else if rest.starts_with(b"*/") {
+            2
+        } else if rest.starts_with(b"/*") && i < last_end {
+            find_subslice(rest, b"*/").map_or(0, |n| n + 2)
+        } else {
+            usize::from(rest[0].is_ascii_whitespace() || rest[0] == 0x0b)
+        };
+        if blank > 0 {
+            if out.last() != Some(&b' ') {
+                out.push(b' ');
+            }
+            i += blank;
+            continue;
+        }
+        if rest[0] != b'\\' {
+            out.push(rest[0].to_ascii_lowercase());
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `or '1'='1`, `and 2=2`, `|| "a" = "a`: a condition that compares a literal with
+/// itself, which nobody writes except to make a WHERE clause true. Expects
+/// [`flatten`]ed text.
+fn always_true(text: &[u8]) -> bool {
+    let word = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    for keyword in [&b"or"[..], b"and", b"xor", b"||", b"&&"] {
+        let symbol = !keyword[0].is_ascii_alphabetic();
+        let mut from = 0;
+        while let Some(n) = find_subslice(&text[from..], keyword) {
+            let (start, end) = (from + n, from + n + keyword.len());
+            from = start + 1;
+            let alone = symbol || (!word(text[..start].last()) && !word(text.get(end)));
+            if alone && compares_with_itself(&text[end..]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn compares_with_itself(text: &[u8]) -> bool {
+    let skip = |t: &[u8]| t.iter().take_while(|b| matches!(b, b' ' | b'(')).count();
+    let text = &text[skip(text)..];
+    if let Some(rest) = text.strip_prefix(b"true") {
+        let rest = &rest[skip(rest)..];
+        return rest.starts_with(b"--") || rest.starts_with(b"#");
+    }
+    // The first literal, and how the second one has to begin.
+    let (literal, rest) = match text.first() {
+        Some(q @ (b'\'' | b'"')) => match text[1..].iter().take(40).position(|b| b == q) {
+            Some(n) => (&text[..=n], &text[n + 2..]),
+            None => return false,
+        },
+        Some(b'0'..=b'9') => {
+            let n = text.iter().take_while(|b| b.is_ascii_digit()).count();
+            text.split_at(n)
+        }
+        _ => return false,
+    };
+    let rest = &rest[skip(rest)..];
+    let Some(rest) = rest
+        .strip_prefix(b"=")
+        .or_else(|| rest.strip_prefix(b"like "))
+    else {
+        return false;
+    };
+    // The closing quote is often left to the query that is being attacked.
+    rest[skip(rest)..]
+        .strip_prefix(literal)
+        .is_some_and(|after| !after.first().is_some_and(u8::is_ascii_alphanumeric))
+}
+
+/// The value of the first header that starts with `name`, colon included.
+fn header<'a>(head: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    head.split(|b| *b == b'\n')
+        .skip(1)
+        .find_map(|l| strip_prefix_ci(trim_cr(l), name))
+        .map(trim_ascii)
 }
 
 fn fact_for(field: Field, f: &HttpFacts) -> Option<u64> {
@@ -391,6 +785,123 @@ mod tests {
             .inspect(req)
             .expect("an encoded SQLi must still be caught");
         assert_eq!(hit.signature, "owasp-sqli-tautology");
+    }
+
+    #[test]
+    fn a_union_is_told_from_a_sentence() {
+        for attack in [
+            "1 union select 1,2",
+            "1/**/UNION/**/ALL/**/SELECT null",
+            "1 /*!50000union*/ /*!select*/ password from users",
+            "1 union(select(password)from(users))",
+            "1 union\tdistinct\nselect 'a'",
+            "the union of 1 union select @@version",
+        ] {
+            assert!(selects_a_union(&flatten(attack.as_bytes())), "{attack}");
+        }
+        for text in [
+            "union select committee",
+            "Our credit union lets you select a branch, 24 hours a day (free)",
+            "select the union you belong to",
+            "reunion selection",
+        ] {
+            assert!(!selects_a_union(&flatten(text.as_bytes())), "{text}");
+        }
+    }
+
+    #[test]
+    fn always_true_is_told_from_a_sentence() {
+        for text in [
+            "either 'a' or 'b'",
+            "for 1 = 1 pound",
+            "2 or 3 = more",
+            "it's true or it's not",
+            "or 1=10",
+            "terms or \"privacy\" = \"terms\"",
+            "band 1=1",
+            "',' or 'x",
+        ] {
+            assert!(!always_true(&flatten(text.as_bytes())), "{text}");
+        }
+        assert!(always_true(&flatten(b"' oR/**/'1'='1")));
+        assert!(always_true(&flatten(br#"{"u":"\" or \"a\"=\"a"}"#)));
+    }
+
+    #[test]
+    fn a_decoy_does_not_hide_what_follows() {
+        let e = engine();
+        for body in [
+            r#"{"x":{"a":"${"},"b":"${7*7}"}"#,
+            r#"{"a":"{{","n":{"m":{}},"b":"{{7*7}}"}"#,
+            r#"[{"a":"$("},(")"),"$(id)"]"#,
+        ] {
+            let request = format!(
+                "POST /x HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n{body}"
+            );
+            assert!(e.inspect(request.as_bytes()).is_some(), "{body}");
+        }
+    }
+
+    #[test]
+    fn hostile_input_costs_no_more_than_its_length() {
+        let e = engine();
+        for piece in [
+            "/* ", "/*!", "or ", "||", "or(", "or'", "union(", "union ", "${", "$(", "{{", "${\"}",
+            "--B", "%", "../", "or 1=",
+        ] {
+            let body = piece.repeat((64 << 10) / piece.len());
+            for kind in ["application/json", "multipart/form-data; boundary=B"] {
+                let head = format!("POST /x HTTP/1.1\r\nHost: x\r\nContent-Type: {kind}\r\n\r\n");
+                let t = std::time::Instant::now();
+                e.inspect(format!("{head}{body}").as_bytes());
+                // Unoptimised and on a busy machine. Quadratic would be minutes.
+                assert!(t.elapsed().as_secs() < 5, "{piece:?}: {:?}", t.elapsed());
+            }
+        }
+    }
+
+    #[test]
+    fn the_new_code_survives_any_input() {
+        let mut seed = 5u32;
+        let words: &[&[u8]] = &[
+            b"or",
+            b"'",
+            b"\"",
+            b"=",
+            b"1",
+            b"/* ",
+            b"*/",
+            b"/*!",
+            b"union",
+            b"select",
+            b"(",
+            b"\\",
+            b" ",
+            b"--B",
+            b"\r\n\r\n",
+            b"filename",
+            b"\xff",
+            b"%",
+            b"%2",
+            b"&",
+            b"true",
+        ];
+        let e = engine();
+        for i in 0..20_000 {
+            let mut text = Vec::new();
+            for _ in 0..seed % 12 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                text.extend_from_slice(words[(seed >> 9) as usize % words.len()]);
+            }
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            always_true(&flatten(&text));
+            selects_a_union(&flatten(&text));
+            body_texts(b"multipart/form-data; boundary=B", &text);
+            if i % 40 == 0 {
+                e.inspect(&text);
+                e.inspect(&[b"POST / HTTP/1.1\r\n\r\n", &text[..]].concat());
+            }
+        }
     }
 
     #[test]

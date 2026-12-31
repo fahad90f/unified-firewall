@@ -11,6 +11,8 @@ use ufw_shared::json::{self, Json, JsonWriter};
 
 const DAEMON_STATUS: &str = "/var/lib/unified-firewall/ufw-daemon-status.json";
 const WAF_STATUS: &str = "/var/lib/unified-firewall/ufw-waf-status.json";
+/// How long after the last visitor the WAF still counts as being in use.
+const WAF_QUIET_SECS: u64 = 15 * 60;
 /// Telemetry older than this is treated as stale — the writer likely died, and
 /// a dead daemon must not leave its layers showing "active" forever.
 const STALE_SECS: u64 = 30;
@@ -79,11 +81,23 @@ fn build_json(daemon: Option<&Json>, waf: Option<&Json>, now: u64) -> String {
     }
     match waf.filter(|v| fresh(v, now)) {
         Some(v) => {
-            w.bool_field("waf_available", true);
+            // Running is not protecting: it sees only what the web server sends
+            // through it. A visitor's request in the last minutes is the proof.
+            let visitor = u(v, "last_visitor_at");
+            let used = visitor > 0 && now.saturating_sub(visitor) <= WAF_QUIET_SECS;
+            w.bool_field("waf_running", true);
+            w.bool_field("waf_available", used && u(v, "signatures") > 0);
+            w.bool_field(
+                "waf_blocks",
+                v.get("mode").and_then(Json::as_str) == Some("block"),
+            );
+            w.u64_field("waf_signatures", u(v, "signatures"));
             w.u64_field("waf_requests", u(v, "requests"));
+            w.u64_field("waf_flagged", u(v, "flagged"));
             w.u64_field("waf_blocked", u(v, "blocked"));
         }
         None => {
+            w.bool_field("waf_running", false);
             w.bool_field("waf_available", false);
         }
     }
@@ -106,7 +120,10 @@ mod tests {
                 "status":{"logging":{"correlations":5,"anomalies":2}},
                 "fleet":{"enabled":true,"members":4}}"#,
         );
-        let waf = parse(r#"{"updated_at":1000,"requests":900,"blocked":12}"#);
+        let waf = parse(
+            r#"{"updated_at":1000,"mode":"block","signatures":60,"requests":900,
+                "flagged":12,"blocked":12,"last_visitor_at":940}"#,
+        );
         let out = build_json(Some(&d), Some(&waf), 1010); // 10s old — fresh
         let v = parse(&out);
         assert_eq!(v.get("available").and_then(Json::as_bool), Some(true));
@@ -116,6 +133,29 @@ mod tests {
         assert_eq!(v.get("fleet_enabled").and_then(Json::as_bool), Some(true));
         assert_eq!(v.get("waf_available").and_then(Json::as_bool), Some(true));
         assert_eq!(u(&v, "waf_blocked"), 12);
+    }
+
+    #[test]
+    fn a_waf_that_no_visitor_passes_through_is_not_shown_as_active() {
+        let shown = |status: &str| {
+            let v = parse(&build_json(None, Some(&parse(status)), 10_000));
+            assert_eq!(v.get("waf_running").and_then(Json::as_bool), Some(true));
+            v.get("waf_available").and_then(Json::as_bool).unwrap()
+        };
+        let status = |visitor: u64, signatures: u64| {
+            format!(
+                r#"{{"updated_at":9999,"mode":"log","signatures":{signatures},
+                    "requests":900,"last_visitor_at":{visitor}}}"#
+            )
+        };
+        assert!(shown(&status(9_900, 60)));
+        assert!(!shown(&status(0, 60)), "only this machine has asked");
+        assert!(!shown(&status(5_000, 60)), "the web server went around it");
+        assert!(!shown(&status(9_900, 0)), "it has nothing to look for");
+        assert!(
+            !shown(r#"{"updated_at":9999,"requests":900}"#),
+            "an old one"
+        );
     }
 
     #[test]

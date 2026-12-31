@@ -1,77 +1,75 @@
-//! `ufw-waf` — a TLS-terminating reverse-proxy WAF.
+//! `ufw-waf` — a web application firewall between a web server and an application.
 //!
 //! The DPI layer inspects HTTP on the wire, so it is blind to an HTTPS payload.
-//! This binary closes that gap the only way it can be closed: it *terminates
-//! TLS*, runs the shipped OWASP signatures ([`ufw_daemon::waf`]) against the
-//! decrypted request, and either forwards a clean request to the backend or
-//! answers a malicious one with `403`. The same signatures that guard plaintext
-//! HTTP at the kernel now guard HTTPS here.
+//! This program sees requests after they have been decrypted, either because it
+//! stands behind the web server (Caddy, nginx) that terminates TLS, or because it
+//! terminates TLS itself (`--features tls`). It runs the shipped signatures
+//! ([`ufw_daemon::waf`]) against each request and passes it on
+//! ([`ufw_daemon::waf_proxy`]).
 //!
-//! It is deliberately a *minimal* proxy: one request per connection
-//! (`Connection: close`), a bounded request size, no HTTP/2, no streaming of
-//! oversized bodies. It is a host-layer WAF to place beside a dedicated edge
-//! WAF and CDN, not a replacement for one — the same honesty the signature set
-//! itself carries. Its value is that the app-layer detection now works on
-//! decrypted traffic, on the origin, with no separate rule format.
+//! It only **reports** by default. `mode = "block"` answers what it recognises
+//! with 403. No signature set is free of mistakes, so watch the log on your own
+//! site before you let it refuse visitors.
+//!
+//! It is a host-layer WAF to place beside a dedicated edge WAF and CDN, not a
+//! replacement for one.
 //!
 //! ```text
-//! ufw-waf --listen 0.0.0.0:8443 --backend 127.0.0.1:8080 \
-//!         --tls-cert server.pem --tls-key server.key      # terminate TLS
-//! ufw-waf --listen 127.0.0.1:8080 --backend 127.0.0.1:9000  # plaintext, behind an edge
+//! ufw-waf --config /etc/unified-firewall/waf.toml
+//! ufw-waf --listen 127.0.0.1:8443 --backend 127.0.0.1:3000
 //! ```
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ufw_daemon::config::Toml;
 use ufw_daemon::signatures::{load_dir, Severity};
-use ufw_daemon::tls::{TlsAcceptor, TlsConfig};
-use ufw_daemon::waf::{WafEngine, WafHit};
+use ufw_daemon::telemetry::{atomic_write, WAF_STATUS_PATH};
+use ufw_daemon::tls::{MaybeTls, TlsAcceptor, TlsConfig};
+use ufw_daemon::waf::WafEngine;
+use ufw_daemon::waf_proxy::{now_unix, Config, Exception, Proxy};
+use ufw_shared::policy_types::Cidr;
 
-/// The largest request head+body the proxy will buffer before rejecting it.
-const MAX_REQUEST: usize = 1024 * 1024;
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// Enough for the buffers and the parsers; 2 MB for each idle connection is not
+/// needed.
+const STACK: usize = 512 * 1024;
 
 struct Options {
     listen: String,
-    backend: String,
     sig_dir: PathBuf,
+    status_file: String,
     tls: Option<TlsConfig>,
     block_at: Severity,
+    proxy: Config,
 }
 
-/// Request/block counters, shared across connection threads and published to
-/// the telemetry file so the ufw-nft console's "Web WAF" layer can go live.
-struct WafCounters {
-    requests: std::sync::atomic::AtomicU64,
-    blocked: std::sync::atomic::AtomicU64,
-}
-
-fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-/// Write the WAF's counters to its telemetry file (atomic; best-effort).
-fn write_waf_status(c: &WafCounters) {
-    use std::sync::atomic::Ordering;
+fn write_status(path: &str, proxy: &Proxy, block: bool, signatures: usize) -> std::io::Result<()> {
+    let c = &proxy.counters;
     let mut w = ufw_shared::json::JsonWriter::with_capacity(256);
     w.begin_object();
     w.str_field("schema", "ufw-waf-status/1");
     w.u64_field("updated_at", now_unix());
+    w.str_field("mode", if block { "block" } else { "log" });
+    w.u64_field("signatures", signatures as u64);
     w.u64_field("requests", c.requests.load(Ordering::Relaxed));
+    w.u64_field("flagged", c.flagged.load(Ordering::Relaxed));
     w.u64_field("blocked", c.blocked.load(Ordering::Relaxed));
+    w.u64_field("refused", c.refused.load(Ordering::Relaxed));
+    w.u64_field("last_visitor_at", c.last_visitor_at.load(Ordering::Relaxed));
     w.end_object();
-    let _ =
-        ufw_daemon::telemetry::atomic_write(ufw_daemon::telemetry::WAF_STATUS_PATH, &w.finish());
+    atomic_write(path, &w.finish())
 }
 
 fn main() {
-    let opts = match parse_args() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return;
+    }
+    let opts = match options(&args) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("ufw-waf: {e}\n\n{USAGE}");
@@ -83,240 +81,316 @@ fn main() {
     for e in &errors {
         eprintln!("ufw-waf: signature: {e}");
     }
-    let engine = Arc::new(WafEngine::new(Arc::new(set)).with_block_threshold(opts.block_at));
+    let signatures = set.signatures.len();
+    if signatures == 0 {
+        // Still start: it stands in the way of the site, and a site without a
+        // WAF is better than no site. But nobody may believe it is working.
+        eprintln!(
+            "ufw-waf: WARNING: no signatures in {}. Requests are passed on WITHOUT being \
+             inspected.",
+            opts.sig_dir.display()
+        );
+    }
+    let engine = WafEngine::new(Arc::new(set)).with_block_threshold(opts.block_at);
 
-    let acceptor = match &opts.tls {
-        Some(cfg) => match TlsAcceptor::from_config(cfg) {
-            Ok(a) => Some(Arc::new(a)),
-            Err(e) => {
-                eprintln!("ufw-waf: TLS: {e}");
-                std::process::exit(1);
-            }
-        },
-        None => None,
-    };
+    let acceptor = opts.tls.as_ref().map(|cfg| {
+        TlsAcceptor::from_config(cfg)
+            .map(Arc::new)
+            .unwrap_or_else(|e| fail(&format!("TLS: {e}")))
+    });
+    let listener = TcpListener::bind(&opts.listen)
+        .unwrap_or_else(|e| fail(&format!("cannot bind {}: {e}", opts.listen)));
 
-    let listener = match TcpListener::bind(&opts.listen) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("ufw-waf: cannot bind {}: {e}", opts.listen);
-            std::process::exit(1);
-        }
-    };
+    let block = opts.proxy.block;
     eprintln!(
-        "ufw-waf: {} → {} ({}), blocking at {} and above",
+        "ufw-waf: {} → {} ({}), {} {} and above, {signatures} signatures",
         opts.listen,
-        opts.backend,
+        opts.proxy.backend[0],
         if acceptor.is_some() {
             "TLS"
         } else {
             "plaintext"
         },
+        if block {
+            "blocking at"
+        } else {
+            "only reporting"
+        },
         opts.block_at.as_str(),
     );
 
-    // Publish request/block counters for the read-only console (best-effort).
-    let counters = Arc::new(WafCounters {
-        requests: std::sync::atomic::AtomicU64::new(0),
-        blocked: std::sync::atomic::AtomicU64::new(0),
+    // It runs for as long as the process does.
+    let proxy: &'static Proxy = Box::leak(Box::new(Proxy::new(opts.proxy, engine)));
+
+    let status_file = opts.status_file;
+    std::thread::spawn(move || {
+        let mut told = false;
+        loop {
+            if let Err(e) = write_status(&status_file, proxy, block, signatures) {
+                if !std::mem::replace(&mut told, true) {
+                    eprintln!("ufw-waf: the console will not see this: {status_file}: {e}");
+                }
+            }
+            std::thread::sleep(Duration::from_secs(3));
+        }
     });
-    {
-        let counters = Arc::clone(&counters);
-        std::thread::spawn(move || loop {
-            write_waf_status(&counters);
-            std::thread::sleep(std::time::Duration::from_secs(3));
-        });
-    }
 
     for conn in listener.incoming() {
-        let Ok(stream) = conn else { continue };
-        let engine = Arc::clone(&engine);
+        let Ok(stream) = conn else {
+            // Out of file descriptors, for example. Do not spin.
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let Some(slot) = proxy.admit() else {
+            proxy.turn_away(stream);
+            continue;
+        };
         let acceptor = acceptor.clone();
-        let backend = opts.backend.clone();
-        let counters = Arc::clone(&counters);
-        std::thread::spawn(move || {
-            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-            match &acceptor {
-                Some(a) => match a.accept(stream) {
-                    Ok(mut tls) => handle(&mut tls, &engine, &backend, &counters),
-                    Err(e) => eprintln!("ufw-waf: TLS handshake: {e}"),
-                },
-                None => {
-                    let mut s = stream;
-                    handle(&mut s, &engine, &backend, &counters)
-                }
-            }
-        });
+        // If there is no thread to be had, the closure is dropped, and with it
+        // the connection and its slot.
+        let _ = std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || {
+                let stream = match &acceptor {
+                    Some(a) => match a.accept(stream) {
+                        Ok(s) => s,
+                        Err(e) => return eprintln!("ufw-waf: TLS: {e}"),
+                    },
+                    None => MaybeTls::Plain(stream),
+                };
+                proxy.serve(stream, &slot);
+            });
     }
 }
 
-/// Read one request, inspect it, and either forward it or block it.
-fn handle<S: Read + Write>(
-    client: &mut S,
-    engine: &WafEngine,
-    backend: &str,
-    counters: &WafCounters,
-) {
-    use std::sync::atomic::Ordering;
-    let request = match read_request(client) {
-        Ok(r) => r,
-        Err(_) => return, // a client that cannot send a request gets no answer
-    };
-    counters.requests.fetch_add(1, Ordering::Relaxed);
-
-    if let Some(hit) = engine.is_blocked(&request) {
-        counters.blocked.fetch_add(1, Ordering::Relaxed);
-        blocked_response(client, &hit);
-        eprintln!(
-            "ufw-waf: BLOCK {} ({}) — {}",
-            hit.signature,
-            hit.severity.as_str(),
-            hit.description
-        );
-        return;
-    }
-
-    match forward(&request, backend) {
-        Ok(response) => {
-            let _ = client.write_all(&response);
-        }
-        Err(_) => {
-            let _ = client.write_all(BAD_GATEWAY);
-        }
-    }
-}
-
-/// Read the request head, then a `Content-Length` body, bounded.
-fn read_request<S: Read>(stream: &mut S) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(8192);
-    let mut chunk = [0u8; 8192];
-    // Read until the end of the header block.
-    loop {
-        if let Some(i) = find(&buf, b"\r\n\r\n") {
-            let head_end = i + 4;
-            let want = content_length(&buf[..head_end]).unwrap_or(0);
-            let have = buf.len() - head_end;
-            // Read the remainder of the declared body.
-            while buf.len() - head_end < want && buf.len() < MAX_REQUEST {
-                let n = stream.read(&mut chunk)?;
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n.min(MAX_REQUEST - buf.len())]);
-            }
-            let _ = have;
-            return Ok(buf);
-        }
-        if buf.len() >= MAX_REQUEST {
-            return Ok(buf);
-        }
-        let n = stream.read(&mut chunk)?;
-        if n == 0 {
-            return Ok(buf);
-        }
-        buf.extend_from_slice(&chunk[..n.min(MAX_REQUEST - buf.len())]);
-    }
-}
-
-/// Connect to the backend, send the request, and read the whole response.
-fn forward(request: &[u8], backend: &str) -> std::io::Result<Vec<u8>> {
-    let mut up = TcpStream::connect(backend)?;
-    up.set_read_timeout(Some(IO_TIMEOUT))?;
-    up.set_write_timeout(Some(IO_TIMEOUT))?;
-    up.write_all(request)?;
-    let mut response = Vec::new();
-    up.read_to_end(&mut response)?;
-    Ok(response)
-}
-
-fn blocked_response<S: Write>(client: &mut S, hit: &WafHit) {
-    let body = format!(
-        "{{\"blocked\":true,\"signature\":\"{}\",\"severity\":\"{}\"}}",
-        hit.signature,
-        hit.severity.as_str()
-    );
-    let response = format!(
-        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = client.write_all(response.as_bytes());
-}
-
-const BAD_GATEWAY: &[u8] =
-    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-
-fn content_length(head: &[u8]) -> Option<usize> {
-    let text = String::from_utf8_lossy(head);
-    for line in text.lines() {
-        if let Some(v) = line
-            .split_once(':')
-            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
-            .map(|(_, v)| v.trim())
-        {
-            return v.parse().ok();
-        }
-    }
-    None
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+fn fail(why: &str) -> ! {
+    eprintln!("ufw-waf: {why}");
+    std::process::exit(1);
 }
 
 const USAGE: &str = "\
-ufw-waf --listen <ADDR> --backend <ADDR> [OPTIONS]
+ufw-waf --config <FILE> | --listen <ADDR> --backend <ADDR> [OPTIONS]
 
-Terminate TLS (or accept plaintext), inspect each HTTP request against the
-shipped OWASP signatures, and forward clean requests to the backend.
+Stand between a web server and an application, check each HTTP request against
+the shipped signatures, and pass it on. Reports by default; `--mode block` also
+refuses what it recognises.
 
-OPTIONS:
-    --listen <ADDR>       Address to accept connections on (required)
-    --backend <ADDR>      Origin to forward clean requests to (required)
+OPTIONS (they win over the configuration file):
+    --config <FILE>       Read settings from a file; see /etc/unified-firewall/waf.toml
+    --listen <ADDR>       Address to accept connections on
+    --backend <ADDR>      The application to pass requests to
+    --mode <M>            log | block (default: log)
+    --block-severity <S>  What counts: this severity and above, one of
+                          low|medium|high|critical (default: medium)
     --sig-dir <DIR>       Signature directory (default: ./sig-rules)
-    --tls-cert <FILE>     PEM certificate — enables TLS termination (needs the `tls` build)
+    --tls-cert <FILE>     PEM certificate; terminates TLS here (needs the `tls` build)
     --tls-key <FILE>      PEM private key
-    --block-severity <S>  Block at this severity and above: low|medium|high|critical (default: medium)
+
+ONLY IN THE FILE:
+    trusted_proxies, exceptions, max_connections, header_timeout_seconds,
+    inspect_kilobytes, status_file
 ";
 
-fn parse_args() -> Result<Options, String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let get = |flag: &str| -> Option<String> {
-        args.iter()
-            .position(|a| a == flag)
-            .and_then(|i| args.get(i + 1).cloned())
-    };
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{USAGE}");
-        std::process::exit(0);
+const FLAGS: &[&str] = &[
+    "listen",
+    "backend",
+    "mode",
+    "block-severity",
+    "sig-dir",
+    "tls-cert",
+    "tls-key",
+    "config",
+];
+const KEYS: &[&str] = &[
+    "listen",
+    "backend",
+    "mode",
+    "block_severity",
+    "sig_dir",
+    "tls_cert",
+    "tls_key",
+    "trusted_proxies",
+    "exceptions",
+    "max_connections",
+    "header_timeout_seconds",
+    "inspect_kilobytes",
+    "status_file",
+];
+
+fn options(args: &[String]) -> Result<Options, String> {
+    let mut flags = std::collections::BTreeMap::new();
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        let name = a
+            .strip_prefix("--")
+            .filter(|n| FLAGS.contains(n))
+            .ok_or(format!("unknown option `{a}`"))?;
+        let value = rest.next().ok_or(format!("--{name} needs a value"))?;
+        flags.insert(name.to_string(), value.clone());
     }
-    let listen = get("--listen").ok_or("--listen <ADDR> is required")?;
-    let backend = get("--backend").ok_or("--backend <ADDR> is required")?;
-    let sig_dir = get("--sig-dir")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("sig-rules"));
-    let block_at = match get("--block-severity").as_deref() {
-        None | Some("medium") => Severity::Medium,
-        Some("low") => Severity::Low,
-        Some("high") => Severity::High,
-        Some("critical") => Severity::Critical,
-        Some(other) => return Err(format!("unknown --block-severity `{other}`")),
+    let file = match flags.get("config") {
+        Some(path) => read_config(Path::new(path))?,
+        None => Toml::default(),
     };
-    let tls = match (get("--tls-cert"), get("--tls-key")) {
+    from_settings(&flags, &file)
+}
+
+fn read_config(path: &Path) -> Result<Toml, String> {
+    let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let text = std::fs::read_to_string(path).map_err(|e| at(&e))?;
+    let file = Toml::parse(&text).map_err(|e| at(&e))?;
+    // A misspelt `mode` would leave a site unprotected without a word.
+    if let Some((key, line)) = file.unknown_keys(KEYS).first() {
+        return Err(at(&format!("line {line}: unknown setting `{key}`")));
+    }
+    Ok(file)
+}
+
+fn from_settings(
+    flags: &std::collections::BTreeMap<String, String>,
+    file: &Toml,
+) -> Result<Options, String> {
+    let get = |flag: &str| -> Result<Option<String>, String> {
+        match flags.get(flag) {
+            Some(v) => Ok(Some(v.clone())),
+            None => file
+                .string(&flag.replace('-', "_"))
+                .map_err(|e| e.to_string()),
+        }
+    };
+    let number = |key: &str, default: u64, range: std::ops::RangeInclusive<u64>| {
+        let n = file.u64(key).map_err(|e| e.to_string())?.unwrap_or(default);
+        if range.contains(&n) {
+            Ok(n)
+        } else {
+            Err(format!(
+                "`{key}` must be between {} and {}, found {n}",
+                range.start(),
+                range.end()
+            ))
+        }
+    };
+
+    let listen = get("listen")?.ok_or("`listen` is not set")?;
+    let to = get("backend")?.ok_or("`backend` is not set")?;
+    let backend: Vec<SocketAddr> = to
+        .to_socket_addrs()
+        .map_err(|e| format!("backend `{to}`: {e}"))?
+        .collect();
+    if backend.is_empty() {
+        return Err(format!("backend `{to}` has no address"));
+    }
+    let block = match get("mode")?.as_deref() {
+        None | Some("log") => false,
+        Some("block") => true,
+        Some(other) => return Err(format!("unknown mode `{other}`: expected `log` or `block`")),
+    };
+    let block_at = match get("block-severity")? {
+        None => Severity::Medium,
+        Some(s) => Severity::parse(&s).ok_or(format!("unknown severity `{s}`"))?,
+    };
+    let tls = match (get("tls-cert")?, get("tls-key")?) {
         (Some(cert), Some(key)) => Some(TlsConfig {
             cert_path: Some(PathBuf::from(cert)),
             key_path: Some(PathBuf::from(key)),
             ..Default::default()
         }),
         (None, None) => None,
-        _ => return Err("--tls-cert and --tls-key must be given together".into()),
+        _ => return Err("the TLS certificate and its key must be given together".into()),
     };
+    let list = |key: &str| file.string_array(key).map_err(|e| e.to_string());
+    let trusted_proxies = list("trusted_proxies")?
+        .iter()
+        .map(|s| {
+            let range = Cidr::parse(s).ok_or(format!("trusted_proxies: `{s}` is not a range"))?;
+            if range.prefix() == 0 {
+                // Then the visitor's own claim about their address would count.
+                return Err(format!("trusted_proxies: `{s}` is everybody"));
+            }
+            Ok(range)
+        })
+        .collect::<Result<_, String>>()?;
+
     Ok(Options {
         listen,
-        backend,
-        sig_dir,
-        tls,
+        sig_dir: get("sig-dir")?.map_or_else(|| PathBuf::from("sig-rules"), PathBuf::from),
+        status_file: file
+            .string("status_file")
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| WAF_STATUS_PATH.to_string()),
         block_at,
+        proxy: Config {
+            backend,
+            block,
+            trusted_proxies,
+            exceptions: list("exceptions")?
+                .iter()
+                .map(|s| Exception::parse(s))
+                .collect::<Result<_, _>>()?,
+            inspect_bytes: number("inspect_kilobytes", 64, 4..=1024)? as usize * 1024,
+            max_connections: number("max_connections", 1024, 1..=100_000)? as usize,
+            header_timeout: Duration::from_secs(number("header_timeout_seconds", 10, 1..=300)?),
+            tls: tls.is_some(),
+        },
+        tls,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(text: &str) -> Result<Options, String> {
+        let base = "listen = \"127.0.0.1:8443\"\nbackend = \"127.0.0.1:3000\"\n";
+        let file = Toml::parse(&format!("{base}{text}")).map_err(|e| e.to_string())?;
+        from_settings(&Default::default(), &file)
+    }
+
+    #[test]
+    fn it_only_reports_unless_told_otherwise() {
+        assert!(!read("").unwrap().proxy.block);
+        assert!(!read("mode = \"log\"").unwrap().proxy.block);
+        assert!(read("mode = \"block\"").unwrap().proxy.block);
+        assert!(read("mode = \"Block\"").is_err());
+    }
+
+    #[test]
+    fn settings_that_would_undo_the_protection_are_refused() {
+        for bad in [
+            "trusted_proxies = [\"0.0.0.0/0\"]",
+            "trusted_proxies = [\"::/0\"]",
+            "trusted_proxies = [\"cloudflare\"]",
+            "exceptions = [\"/\"]",
+            "exceptions = [\"admin\"]",
+            "exceptions = [\"/a/../b\"]",
+            "max_connections = 0",
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_shipped_configuration_is_valid_and_only_reports() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../build/linux/waf.toml");
+        let file = read_config(Path::new(path)).unwrap();
+        let o = from_settings(&Default::default(), &file).unwrap();
+        assert!(!o.proxy.block);
+        assert!(o.listen.starts_with("127.0.0.1:"), "{}", o.listen);
+        // Cloudflare's ranges are the ones on the never-block list.
+        let ranges = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../build/linux/never-block.conf"
+        ))
+        .unwrap();
+        let mut n = 0;
+        for line in ranges.lines().map(str::trim) {
+            if let Some(range) = Cidr::parse(line) {
+                assert!(o.proxy.trusted_proxies.contains(&range), "{line}");
+                n += 1;
+            }
+        }
+        assert_eq!(n, 22);
+    }
 }

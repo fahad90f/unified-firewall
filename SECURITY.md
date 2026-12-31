@@ -42,7 +42,7 @@ blocks is a vulnerability in the operator.
 | --- | --- | --- |
 | **L3/L4 packet policy** | one `nftables` table (`inet ufw`), compiled from your policy | **Enforces today.** No kernel module required. |
 | **Identity-aware / DPI** | ring-0 kernel module (`ufw.ko`) + eBPF, policy over netlink | **Available via the shipped DKMS module**, off by default (`mode=monitor`). Not externally audited — see below. |
-| **Detection** (IDS/IPS sigs, WAF, egress anomaly, port-scan, C2 beaconing, brute-force, DNS-tunnel, honeypot/deception, JA3/JA4) | user-space daemon + console | Detects and logs; enforcement of a detection is a separate, opt-in response. WAF full-pipeline efficacy is **measured** (89.7% catch / 0% FP on an independent corpus) — see `docs/design/detection-efficacy.md`. |
+| **Detection** (IDS/IPS sigs, WAF, egress anomaly, port-scan, C2 beaconing, brute-force, DNS-tunnel, honeypot/deception, JA3/JA4) | user-space daemon + console | Detects and logs; enforcement of a detection is a separate, opt-in response. The WAF (`ufw-waf`) sees only what your web server sends through it, is not started by the installers and reports by default instead of blocking. Its efficacy is **measured** (27 of 29 attacks, 0 of 13 harmless requests, on a small corpus of our own) — see `docs/design/detection-efficacy.md`. |
 | **Licensing / activation** | Supabase edge functions + a client node-lock | A **deterrent**, not DRM (see `website/LICENSING.md`). |
 
 The packet layer is real enforcement: after `firewall apply`, the kernel filters

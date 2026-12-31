@@ -76,8 +76,11 @@ DPI layer cannot see, because an HTTPS payload is ciphertext to it. The same
 signatures are authored once and enforced both by the kernel DPI path (on
 plaintext) and by this engine (behind a TLS-terminating reverse proxy).
 
-What it is *not*, and its own module doc says so: a full WAF. No request
-normalization pipeline, no OWASP Core Rule Set, no virtual patching, no bot
+It protects only what your web server sends through it, reports by default
+instead of blocking, and is not started by the installers
+([how to set it up](../deployment/edge_integration.md#ufw-waf-behind-caddy)).
+
+What it is *not*, and its own module doc says so: a full WAF. No OWASP Core Rule Set, no virtual patching, no bot
 management. It is signature detection on decrypted traffic — the slice a host
 firewall can genuinely provide — meant to sit **beside** a dedicated edge WAF,
 not replace one. So "it isn't a WAF" is too strong; "it isn't a *full,

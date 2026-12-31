@@ -47,3 +47,27 @@ fn the_key_older_installers_wrote_does_not_turn_the_fleet_on() {
     let own = "[api]\nfleet_secret = \"0123456789abcdef0123456789abcdef\"\n";
     assert!(Config::parse(own).unwrap().api.fleet_key().is_some());
 }
+
+/// A WAF that nothing is sent through protects nothing, and one whose status is
+/// "running" suggests the opposite.
+#[test]
+fn no_installer_starts_the_waf_by_itself() {
+    for script in ["install.sh", "build/linux/build-deb.sh"] {
+        let path = format!("{}/../{script}", env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        for line in text.lines().map(str::trim) {
+            let services = line.starts_with("for s in ") && line.contains("ufw-waf");
+            let starts = services && line.contains("firewall-policy ufw-daemon");
+            assert!(!starts, "{script}: {line}");
+            let direct = line.contains("enable --now ufw-waf") && !line.starts_with(['#', 'e']);
+            // The one exception: a web server that already sends requests to it.
+            if direct {
+                let before = &text[..text.find(line).unwrap()];
+                assert!(
+                    before.rfind("grep -rqs ':8443'") > before.rfind("\nif "),
+                    "{script}: {line}"
+                );
+            }
+        }
+    }
+}
