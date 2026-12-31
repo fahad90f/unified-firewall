@@ -21,8 +21,11 @@
 //!   byte is read.
 //! * A read timeout means a client that opens a connection and stops talking
 //!   releases the worker thread rather than holding it forever.
-//! * A bearer token is required unless the listener is on loopback *and* no
-//!   token is configured, and the source address must pass the allow-list.
+//! * Changing anything takes the bearer token, always. With no token configured,
+//!   a loopback caller may read and nobody may do more: every program on the
+//!   machine can reach loopback, so being there proves nothing. (The control
+//!   socket, which only root can open, needs no token.)
+//! * The source address must pass the allow-list.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener};
@@ -31,6 +34,8 @@ use std::time::Duration;
 
 use crate::config::ApiConfig;
 use crate::state::DaemonState;
+
+use ufw_shared::web_guard::{self, Browser};
 
 use super::{parse_body, token_matches, ApiError, Authority, Request, Response, Router};
 
@@ -292,8 +297,20 @@ pub fn authorize(
         }
         // No token configured. The configuration layer already refuses to bind
         // a non-loopback address in that case, so reaching here means the
-        // caller is local.
-        None if peer.is_loopback() => Ok(Authority::Admin),
+        // caller is local — or is a web page in a local browser. A token would
+        // keep that page out; without one, only these headers can.
+        None if peer.is_loopback() => {
+            let origin = request.header("origin");
+            let listed = !cors_headers(origin, &config.cors_origins).is_empty();
+            let browser = Browser {
+                host: request.header("host"),
+                origin: origin.filter(|_| !listed),
+                fetch_site: request.header("sec-fetch-site").filter(|_| !listed),
+                opens_page: false,
+            };
+            web_guard::check(&browser, &[]).map_err(ApiError::forbidden)?;
+            Ok(Authority::ReadOnly)
+        }
         None => Err(ApiError::unauthorized(
             "no api.auth_token is configured, so only loopback callers are accepted",
         )),
@@ -682,12 +699,30 @@ mod tests {
     }
 
     #[test]
-    fn loopback_without_a_token_is_admin() {
+    fn loopback_without_a_token_may_only_read() {
         let r = request("GET /v1/status HTTP/1.1\r\n\r\n").unwrap();
         assert_eq!(
             authorize(&config(), loopback(), &r).unwrap(),
-            Authority::Admin
+            Authority::ReadOnly
         );
+    }
+
+    #[test]
+    fn another_sites_page_cannot_read_a_tokenless_api() {
+        let ask = |headers: &str, c: &ApiConfig| {
+            let r = request(&format!("GET /v1/status HTTP/1.1\r\n{headers}\r\n")).unwrap();
+            authorize(c, loopback(), &r).map_err(|e| e.status)
+        };
+        let own = "Host: 127.0.0.1:9600\r\n";
+        assert!(ask(own, &config()).is_ok());
+        assert_eq!(ask("Host: evil.example:9600\r\n", &config()), Err(403));
+        let page = format!("{own}Origin: https://dash.example\r\nSec-Fetch-Site: cross-site\r\n");
+        assert_eq!(ask(&page, &config()), Err(403));
+
+        // Unless the operator listed that site as the fleet dashboard.
+        let mut listed = config();
+        listed.cors_origins = vec!["https://dash.example".into()];
+        assert!(ask(&page, &listed).is_ok());
     }
 
     #[test]
@@ -797,7 +832,7 @@ mod tests {
     fn the_metrics_endpoint_serves_a_prometheus_exposition() {
         let h = harness();
         let mut stream = MockStream {
-            input: Cursor::new(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n".to_vec()),
+            input: Cursor::new(b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:9600\r\n\r\n".to_vec()),
             output: Vec::new(),
         };
         handle_connection(&h.router, &config(), loopback(), &mut stream);

@@ -58,9 +58,9 @@ All firms below are real, well-known, and independently verifiable. Confidence r
 - *Policy → ruleset emission:* the packet compiler (`ufw-policy-lang`, `cli/` packet compiler; tests in `cli/tests/`). Central question: can an authored policy compile to an `inet ufw` ruleset that **allows what it names as denied, or denies what it names as allowed**? Confirm the stated invariant — untranslatable rules are dropped, never silently weakened — and that `nft -c` validation before commit cannot be bypassed. This layer enforces today, so a miscompile is a silent policy bypass (threat-model Asset 2, attack-surface #3/#4).
 - *Ring-0 hostile-byte parsers:* the packet decoders, stream reassembly, and DPI automaton in `kernel/linux/src/` and `kernel/linux/inc/`, plus the memory-safe Rust reference `kernel/linux/rust/ufw_kcore`. This is the only place attacker-controlled bytes are parsed in ring 0 (adversary A1, attack-surface #1) — memory-safety bugs here are remote kernel DoS/RCE. Assess the C directly and validate that the `differential` equivalence gate (`UFW_DIFF_REQUIRE=1`) and the fuzz harness (`.github/workflows/fuzz.yml`) actually constrain what the shipped C does. The module is off by default; scope covers the built/loaded (`mode=enforce`) configuration.
 
-**2 — Daemon IPC / request-path + loopback console's one mutating action**
+**2 — Daemon IPC / request-path + the loopback console's mutating actions**
 - Daemon REST and request handling (`daemon/`, `ufwd` on `:9600`): fleet-plane messages are HMAC-authenticated with `fleet_secret` (≥32 chars); verify auth, request-path subprocess bounding, fault isolation, and pre-apply policy-integrity checks (adversary A3, attack-surface #6; daemon↔module netlink #7).
-- Web console (`cli/src/bin/ufw-nft/dashboard/`, `:8787`): binds loopback, read-only **except** the single `Contain` action, which mutates nftables and is gated on the request arriving over loopback and audited. Verify the loopback gate and audit trail, and the optional mTLS + RBAC path (`--features tls`, client-cert→role mapping) (adversary A2, attack-surface #5). Local privilege boundary.
+- Web console (`cli/src/bin/ufw-nft/dashboard/`, `:8787`): binds loopback; reading is open to every local user, while blocking an address, changing the automatic responses, capturing packets and scanning the network need a token from a root-only file. Verify the token check, the refusal of requests from other sites (`shared/src/web_guard.rs`), the never-block list and the audit trail, and the optional mTLS + RBAC path (`--features tls`, client-cert→role mapping) (adversary A2, attack-surface #5). Local privilege boundary.
 
 **3 — Licensing client trust + Ed25519 / hardware binding**
 - Client trust decision and node-lock (`cli/src/bin/ufw-nft/license.rs`): Ed25519 verification, hardware binding, machine id sent as salted SHA-256 (raw id never leaves), store root-only `0600` (attack-surface #11, adversary A4). Confirm the deterrent cannot be trivially forged into "enforcement-on," and — the durable control — that recurring paid value is **server-gated**, not merely a client boolean.
@@ -71,7 +71,7 @@ All firms below are real, well-known, and independently verifiable. Confidence r
 - Defeating an attacker who already holds **root on the protected host** (explicit non-goal).
 - **Unbreakable** license enforcement — client-side licensing is a deterrent, not DRM (adversary A4).
 - A **real-world detection-efficacy figure** on an independent labeled pcap corpus. Published detection numbers are correctness/regression figures against corpora built to the detectors' own models; re-measuring novel-attack efficacy is not asked here.
-- Protecting the console against an attacker already inside the loopback trust zone **without** the mTLS build.
+- Hiding what the console **shows** from other local users **without** the mTLS build.
 - Upstream `nftables`/netfilter and the eBPF verifier themselves (kernel's own).
 
 #### Deliverables expected

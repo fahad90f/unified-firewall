@@ -10,7 +10,7 @@ noted separately. Nothing is externally audited yet.
 | 2 | **eBPF programs** (XDP filter, conntrack, metering, identity LSM) | network / LSM hooks | kernel (verifier-checked) | verifier rejects unbounded loops/OOB; `bpftool prog load` gate in `make check` | ❌ |
 | 3 | **nftables ruleset** (`inet ufw`) | network | kernel netfilter (mature) | compiled artifact validated by `nft -c` before commit; confined to one table so `revert` is exact | n/a (kernel's own) |
 | 4 | **Policy compiler** (`ufw-policy-lang`) | whoever authors/ships a policy | user-space, runs as root at `apply` | untranslatable rules dropped, never weakened; extensive unit tests; **parser fuzzed** (no-panic on hostile bytes); the **emitted nft is packet-checked against a real kernel** (netns conformance) so what it enforces = what you wrote; kernel validates output before load | ❌ (internal tests only) |
-| 5 | **Web console** (`ufw-nft dashboard`, `:8787`) | **loopback only** | root (reads tables/logs; one loopback-gated write) | binds `127.0.0.1`; read-only except `Contain`, which is gated on the request arriving over loopback and audited; **request-head parser fuzzed** (the class the unauth crash was in); optional mTLS + RBAC (`--features tls`) with client-cert→role mapping | ❌ |
+| 5 | **Web console** (`ufw-nft dashboard`, `:8787`) | **loopback only** | root (reads tables/logs; writes the block table) | binds `127.0.0.1`; anyone local may look, a change needs the root-only token; requests from other sites refused; never-block list; blocks audited; **request-head parser fuzzed** (the class the unauth crash was in); optional mTLS + RBAC (`--features tls`) with client-cert→role mapping | ❌ |
 | 6 | **Daemon REST + wire protocol** (`ufwd`, `:9600`) | loopback / fleet plane | root (daemon) | request-path subprocesses bounded; fault-isolated handlers; **wire-protocol decoder fuzzed**; fleet messages HMAC-authenticated (`fleet_secret` ≥32 chars), and **Ed25519-signed** with `--features tls` + `api.fleet_ed25519_pubkey`; privilege-reduced, boot-ordered systemd unit | ❌ |
 | 7 | **Daemon ↔ module netlink** | local root / daemon | ring 0 receives policy | policy integrity checked before apply; module defaults to monitor | ❌ |
 | 8 | **CLIs** (`ufw-nft`, `ufwctl`, `firewall`) | local root | root | re-exec under sudo with one prompt; `revert`/`trial` lockout-safety | n/a |
@@ -27,9 +27,8 @@ noted separately. Nothing is externally audited yet.
   fuzzed, and mirrored by a memory-safe Rust twin — but **not externally
   audited**, which is the single biggest gap between this being "hardened" and
   "trustworthy for a fleet."
-- **#5/#6** assume the loopback trust zone is trusted. If it isn't (shared host,
-  multiple local users), treat console/daemon access as privileged and use the
-  mTLS build.
+- **#5/#6** let every local user read. If they must not (shared host, multiple
+  local users), use the mTLS build or do not run the console there.
 - **#9/#10** are internet-facing. Their defense is that the sensitive tables are
   unreachable except through the service role inside the functions, and `admin`
   is doubly gated (JWT + allowlist).
@@ -39,5 +38,5 @@ noted separately. Nothing is externally audited yet.
 - Don't build the kernel module unless you need identity/DPI enforcement (#1,
   #2, #7, #13 all disappear).
 - Keep the console and daemon on loopback; reach them via SSH tunnel.
-- Rotate `fleet_secret`; never expose the Supabase service-role key.
+- Leave `fleet_secret` unset unless you run a fleet, and rotate it if you do; never expose the Supabase service-role key.
 - Verify the published SHA-256 of the `.deb` until signed releases land.

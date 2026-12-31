@@ -603,6 +603,10 @@
   kbd { font-family: var(--mono); font-size: 11px; background: var(--surface-3); border: 1px solid var(--border-strong); border-bottom-width: 2px; border-radius: 5px; padding: 1px 6px; color: var(--text); }
   .toast { position: fixed; z-index: 70; left: 50%; bottom: 22px; transform: translateX(-50%) translateY(20px); opacity: 0; transition: transform .2s, opacity .2s;
     background: var(--text); color: var(--bg); font-size: 13px; font-weight: 600; padding: 9px 16px; border-radius: 999px; box-shadow: var(--shadow-lg); pointer-events: none; }
+  .tokenask { margin: auto; max-width: min(440px, 92vw); padding: 20px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg); color: var(--text); box-shadow: var(--shadow-lg); }
+  .tokenask::backdrop { background: rgba(0,0,0,.45); }
+  .tokenask h3 { margin: 0 0 8px; } .tokenask p { margin: 0 0 10px; font-size: 13px; } .tokenask .mono { overflow-wrap: anywhere; }
+  .tokenask input { width: 100%; height: 34px; box-sizing: border-box; } .tokenask .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
   .toast.show { transform: translateX(-50%) translateY(0); opacity: 1; }
 
   /* ---- responsive ------------------------------------------------------- */
@@ -1133,6 +1137,15 @@
 </div>
 <div id="tt" role="status"></div>
 <div class="toast" id="toast" role="status"></div>
+<dialog id="tokenAsk" class="tokenask" aria-labelledby="tokenTitle">
+  <form id="tokenForm">
+    <h3 id="tokenTitle">Console token</h3>
+    <p>Changing the firewall needs the token that only root can read on this server:</p>
+    <p class="mono">sudo cat /etc/unified-firewall/console-token</p>
+    <input id="tokenInput" type="password" autocomplete="off" spellcheck="false" aria-label="Console token">
+    <div class="row"><button type="button" class="mini" id="tokenCancel">Cancel</button><button type="submit" class="mini">Continue</button></div>
+  </form>
+</dialog>
 <div class="sr-only" id="srPosture" role="status" aria-live="polite"></div>
 
 <script>
@@ -1163,7 +1176,32 @@ $("help").onclick = () => toggleHelp();
 
 /* ---- toast ------------------------------------------------------------ */
 let toastT = 0;
-function toast(msg){ const t = $("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toastT); toastT = setTimeout(()=>t.classList.remove("show"), 1800); }
+function toast(msg){ const t = $("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toastT); toastT = setTimeout(()=>t.classList.remove("show"), Math.max(1800, String(msg).length*60)); }
+
+/* ---- the console token ------------------------------------------------ */
+// Looking needs nothing; changing something needs the token. It is asked for
+// when the server first says so and kept for this tab only.
+const TOKEN="ufw-console-token";
+function askToken(){
+  return new Promise(done=>{
+    const d=$("tokenAsk"), f=$("tokenForm"), i=$("tokenInput"); i.value="";
+    f.onsubmit=e=>{ e.preventDefault(); const v=i.value.trim(); if(!v) return; sessionStorage.setItem(TOKEN,v); d.close("ok"); };
+    $("tokenCancel").onclick=()=>d.close("");
+    d.onclose=()=>{ i.value=""; done(d.returnValue==="ok"); };
+    d.returnValue=""; d.showModal(); i.focus();
+  });
+}
+async function act(url,{method="GET",timeout=60000}={}){
+  for(;;){
+    const t=sessionStorage.getItem(TOKEN);
+    const r=await fetch(url,{method,cache:"no-store",headers:t?{Authorization:"Bearer "+t}:{},signal:AbortSignal.timeout(timeout)});
+    if(r.status!==403) return r;
+    const why=await r.clone().json().catch(()=>({}));
+    if(!why.needs_token) return r;
+    if(t){ sessionStorage.removeItem(TOKEN); toast("The token was not accepted"); }
+    if(!await askToken()) throw new Error("no token given");
+  }
+}
 
 /* ---- polling ---------------------------------------------------------- */
 let intervalMs = store.get("interval",3000), timer=null, lastOk=false, busy=false, failCount=0;
@@ -1501,7 +1539,7 @@ function renderContained(list){
 async function containIp(ip, ttl){
   ttl = ttl||3600;
   try{
-    const r=await fetch(`/api/contain?ip=${encodeURIComponent(ip)}&ttl=${ttl}`,{method:"POST"});
+    const r=await act(`/api/contain?ip=${encodeURIComponent(ip)}&ttl=${ttl}`,{method:"POST"});
     const j=await r.json();
     if(j.ok){ toast(`Contained ${ip} — auto-expires in ${Math.round(ttl/60)} min`); refresh(); }
     else toast(`Contain failed: ${j.error||"unknown error"}`);
@@ -1509,7 +1547,7 @@ async function containIp(ip, ttl){
 }
 async function releaseIp(ip){
   try{
-    const r=await fetch(`/api/release?ip=${encodeURIComponent(ip)}`,{method:"POST"});
+    const r=await act(`/api/release?ip=${encodeURIComponent(ip)}`,{method:"POST"});
     const j=await r.json();
     if(j.ok){ toast(`Released ${ip}`); refresh(); }
     else toast(`Release failed: ${j.error||"unknown error"}`);
@@ -1830,7 +1868,7 @@ function renderDossier(src){
 function capturePcap(src,btn){
   if(btn){ btn.disabled=true; btn.classList.add("busy"); btn.textContent="Capturing… (≤12s)"; }
   const done=()=>{ if(btn){ btn.disabled=false; btn.classList.remove("busy"); btn.textContent="⤓ Capture packets"; } };
-  fetch("/api/pcap?ip="+encodeURIComponent(src)+"&n=200").then(async r=>{
+  act("/api/pcap?ip="+encodeURIComponent(src)+"&n=200").then(async r=>{
     const ct=r.headers.get("content-type")||"";
     if(ct.indexOf("tcpdump")!==-1){
       const b=await r.blob(); const url=URL.createObjectURL(b); const a=document.createElement("a");
@@ -2062,9 +2100,9 @@ async function loadNetwork(active){
   (active?scanBtn:reBtn).innerHTML=`<span class="spin"></span> ${active?"Scanning…":"Refreshing…"}`;
   if(active) setNetStatus("Sweeping this host's local subnet — probing for devices and the services they expose. This can take a few seconds…");
   try {
-    const ctl=new AbortController(); const to=setTimeout(()=>ctl.abort(),40000);
-    const r=await fetch("/api/network"+(active?"?scan=1":""),{cache:"no-store",signal:ctl.signal}); clearTimeout(to);
-    netState=await r.json(); renderNetwork();
+    const r=await act("/api/network"+(active?"?scan=1":""),{timeout:40000}); const v=await r.json();
+    if(!r.ok) throw new Error(v.error||"refused");
+    netState=v; renderNetwork();
   } catch(err){ setNetStatus("Network query failed — "+esc(err&&err.message||String(err))+". The dashboard itself is still running."); }
   finally { netBusy=false; scanBtn.classList.remove("busy"); reBtn.classList.remove("busy");
     scanBtn.innerHTML=NET_SCAN_LABEL; reBtn.innerHTML=NET_RESCAN_LABEL; }
@@ -2264,7 +2302,8 @@ async function loadTraps(){
   }catch(e){ sum.textContent="Could not load traps."; }
 }
 async function setTrapContain(on){
-  try{ await fetch("/api/honeypot/contain?enabled="+(on?1:0),{method:"POST"}); }catch(e){}
+  try{ const j=await (await act("/api/honeypot/contain?enabled="+(on?1:0),{method:"POST"})).json(); if(!j.ok) throw new Error(j.error||"refused"); }
+  catch(e){ toast("Not changed: "+(e&&e.message||e)); }
   loadTraps();
 }
 async function loadFeatures(){
@@ -2634,13 +2673,13 @@ function renderRespond(){
 }
 async function postRule(id,params){
   const qs=Object.entries(params).map(([k,v])=>k+"="+encodeURIComponent(v)).join("&");
-  try{ const r=await fetch(`/api/autoresponse/rule?id=${encodeURIComponent(id)}&${qs}`,{method:"POST"}); const j=await r.json();
-    if(j.ok){ toast("Playbook updated"); loadRespond(); } else toast("Update failed"); }
+  try{ const r=await act(`/api/autoresponse/rule?id=${encodeURIComponent(id)}&${qs}`,{method:"POST"}); const j=await r.json();
+    if(j.ok){ toast("Playbook updated"); loadRespond(); } else toast("Update failed: "+(j.error||"unknown error")); }
   catch(e){ toast("Update failed"); }
 }
 $("arEnabled").addEventListener("change",async e=>{
   const on=e.target.checked;
-  try{ const r=await fetch(`/api/autoresponse?enabled=${on?1:0}`,{method:"POST"}); const j=await r.json();
+  try{ const r=await act(`/api/autoresponse?enabled=${on?1:0}`,{method:"POST"}); const j=await r.json();
     if(j.ok){ toast(on?"Auto-response ENABLED":"Auto-response disabled"); if(on && "Notification" in window && Notification.permission==="default"){ try{Notification.requestPermission();}catch(_){} } loadRespond(); }
     else { toast("Failed to change engine"); e.target.checked=!on; } }
   catch(_){ toast("Failed to change engine"); e.target.checked=!on; }

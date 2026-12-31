@@ -123,7 +123,9 @@ with its hit counters, every denied or alerted packet — source, port,
 service, the rule that stopped it and the policy author's reason why — plus
 attack-pattern analysis (port scans, RDP/VNC break-in attempts, SMB
 lateral-movement probes, blocked egress) and this host's listening services
-and active connections. It is read-only and binds loopback.
+and active connections. It binds loopback and lets every local program look;
+changing something asks for the token (`sudo cat
+/etc/unified-firewall/console-token`).
 
 This is real enforcement of the L3/L4 policy via `ufw-nft` (one nftables
 table, `inet ufw`, nothing else touched). Identity and DPI rules still need
@@ -178,8 +180,10 @@ faked green (see [`docs/design/advanced_detection_status.md`](docs/design/advanc
   stream and contain matching sources with escalating, auto-expiring blocks —
   audited, public-IP-only, off until an operator turns it on.
 - **One-click containment.** Block a source at the kernel with an auto-expiry
-  timeout; every action is audited and gated by role (loopback, a bearer token,
-  or a client certificate — see access control below).
+  timeout; every action is audited and needs a token or a client certificate
+  (see access control below). Your proxy's ranges
+  (`/etc/unified-firewall/never-block.conf`), the gateway and whoever is logged
+  in over SSH can never be blocked.
 - **IDS/IPS engine.** A Suricata-subset rule engine over the event stream, plus
   the in-kernel DPI signature set the daemon compiles and ships as a table.
 - **Beaconing detection.** Flags command-and-control callbacks by the regularity
@@ -193,8 +197,8 @@ faked green (see [`docs/design/advanced_detection_status.md`](docs/design/advanc
 - **Role-based access control + mTLS.** Three roles (viewer / responder /
   admin) gate every mutating action. A caller's role comes, strongest first,
   from a **client certificate** (verified by rustls against your CA, mapped to a
-  role by its SHA-256 fingerprint — `--features tls`), then a bearer token, then
-  loopback. A build without TLS refuses `--tls-*` rather than serving plaintext.
+  role by its SHA-256 fingerprint — `--features tls`), then a bearer token.
+  Without either, a caller may only look, also from loopback. A build without TLS refuses `--tls-*` rather than serving plaintext.
 - **Signed fleet distribution.** HMAC-signed policy bundles with hash-based
   canary membership and rate-based automatic rollback; a **staged-rollout
   controller** widens a rollout through gated waves (1%→10%→50%→100%), advancing

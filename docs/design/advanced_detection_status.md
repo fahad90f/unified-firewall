@@ -128,8 +128,8 @@ for the runtime hours and third-party audit that Tier 0 names.
   (`contain`/`release` → Contain, `autoresponse` → Configure, `pcap` → Capture).
   A caller's role comes, strongest credential first, from a verified client
   certificate, then an `Authorization: Bearer <token>`, then loopback status
-  (default admin), else viewer — preserving the previous loopback-only behaviour
-  when no TLS or tokens are configured. `GET /api/whoami` reports the caller's
+  (default viewer), else viewer. The installer generates one admin token in the
+  root-only `/etc/unified-firewall/console-token`. `GET /api/whoami` reports the caller's
   role, capability map, and cert identity. The role/permission logic is pure and
   unit-tested.
 - **mTLS — implemented, behind the `tls` feature:** `dashboard/tls.rs` terminates

@@ -39,6 +39,7 @@ pub mod log_types;
 pub mod manifest;
 pub mod policy_types;
 pub mod protocol;
+pub mod web_guard;
 
 /// The platform a component is built for or a policy is compiled for.
 ///

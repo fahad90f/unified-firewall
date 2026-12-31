@@ -328,8 +328,17 @@ fn run() -> Result<(), String> {
     // it, the daemon is a single host with no distribution point, and the
     // fleet endpoints report themselves disabled rather than trusting an
     // unauthenticated bundle.
-    if let Some(secret) = &config.api.fleet_secret {
-        let mut verifier = ufw_daemon::fleet::Verifier::new(secret.clone());
+    if config.api.fleet_secret.is_some() && config.api.fleet_key().is_none() {
+        logs.note(
+            &config.daemon.host_id,
+            Severity::Warning,
+            EventKind::SystemFault,
+            "api.fleet_secret is the public example value, so fleet control stays off; \
+             set your own secret or remove the line",
+        );
+    }
+    if let Some(secret) = config.api.fleet_key() {
+        let mut verifier = ufw_daemon::fleet::Verifier::new(secret.to_string());
         let mut how = "HMAC-SHA256";
         if let Some(hexkey) = &config.api.fleet_ed25519_pubkey {
             match ufw_shared::hash::unhex(hexkey) {

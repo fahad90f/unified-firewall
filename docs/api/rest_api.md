@@ -16,6 +16,11 @@ tls_client_ca = "/etc/unified-firewall/clients.crt"   # optional mTLS
 
 `Authorization: Bearer <token>`, compared in constant time.
 
+Without an `auth_token` (loopback only) the API answers questions and refuses
+every change, because any local program can reach loopback. Use the control socket
+(`ufw`, as root) for changes, or set a token. A browser page of another site is
+refused in that mode unless its origin is in `cors_origins`.
+
 ## TLS
 
 TLS is a **build-time opt-in**:

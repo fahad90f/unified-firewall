@@ -161,3 +161,18 @@ pub fn have_ssh() -> bool {
     );
     found
 }
+
+/// Whether a lab's rules can write to the kernel log, for tests of what reads it.
+#[track_caller]
+pub fn kernel_log_is_readable() -> bool {
+    let allowed = std::fs::read_to_string("/proc/sys/net/netfilter/nf_log_all_netns")
+        .is_ok_and(|v| v.trim() == "1");
+    assert!(
+        allowed || std::env::var("UFW_NETNS_REQUIRE").as_deref() != Ok("1"),
+        "needs `sysctl -w net.netfilter.nf_log_all_netns=1` on a disposable machine"
+    );
+    if !allowed {
+        eprintln!("skipping: net.netfilter.nf_log_all_netns is not 1");
+    }
+    allowed
+}

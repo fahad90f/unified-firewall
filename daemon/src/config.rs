@@ -587,7 +587,8 @@ pub struct ApiConfig {
     /// loopback only, which is also the default bind.
     pub allow_from: Vec<IpAddr>,
     /// Bearer token required by the network-facing APIs. Absent means those
-    /// APIs refuse to start on a non-loopback address.
+    /// APIs refuse to start on a non-loopback address, and on a loopback one
+    /// answer questions but change nothing.
     pub auth_token: Option<String>,
     /// Shared secret that authenticates fleet policy bundles (HMAC-SHA256).
     /// Absent means the fleet control surface is disabled. Distinct from
@@ -620,6 +621,17 @@ pub struct ApiConfig {
     /// until its origin is listed here. A single `"*"` allows any origin, which
     /// is only sensible behind a token or on a trusted network.
     pub cors_origins: Vec<String>,
+}
+
+impl ApiConfig {
+    /// The fleet secret, unless it is the one that installers up to 2026 wrote
+    /// into every configuration. Everybody can read that one in the source, so a
+    /// bundle signed with it proves nothing.
+    pub fn fleet_key(&self) -> Option<&str> {
+        self.fleet_secret
+            .as_deref()
+            .filter(|s| !s.starts_with("CHANGE-ME"))
+    }
 }
 
 impl Default for Config {

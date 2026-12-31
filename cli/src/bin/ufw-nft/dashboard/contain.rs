@@ -1,8 +1,9 @@
 //! One-click containment: drop an attacker at the kernel, with auto-expiry.
 //!
 //! The console's read paths never mutate anything. This is the one deliberate
-//! exception — and it is gated accordingly: the handler only accepts it from a
-//! loopback caller, every action is appended to an audit log, and each block
+//! exception — and it is gated accordingly: the handler only accepts it with a
+//! token (see `rbac.rs`), the proxy, the gateway and whoever is logged in over
+//! SSH can never be blocked (see `never_block.rs`), every action is appended to an audit log, and each block
 //! carries a native nftables set timeout so it *auto-reverts*. A block made in
 //! error clears itself; nothing here is permanent unless the operator asks.
 //!
@@ -138,6 +139,11 @@ pub fn contain_note(ip: &str, ttl_secs: u64, note: &str) -> Result<(), String> {
 
 fn contain_inner(ip: &str, ttl_secs: u64, note: Option<&str>) -> Result<(), String> {
     let (addr, v6) = parse_ip(ip)?;
+    // Here and not in the callers: the button, the auto-response engine and the
+    // honeypot all end up in this function.
+    if let Some(why) = super::never_block::reason(addr) {
+        return Err(format!("{addr} is on the never-block list: {why}"));
+    }
     ensure()?;
     let set = if v6 { "contained6" } else { "contained" };
     let elem = if ttl_secs == 0 {

@@ -9,17 +9,18 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# The console is read-only apart from the one loopback-gated Contain action. It
-# needs root to read the kernel's tables and (only for a request that arrives on
-# loopback) write the contain table. It binds 127.0.0.1 — reachable only from
-# this machine. To reach it from elsewhere, put it behind an SSH tunnel:
+# Anyone on this machine can look at the console; blocking an address or changing
+# a setting needs the token in /etc/unified-firewall/console-token, which only
+# root can read. The service needs root to read the kernel's tables and to write
+# its own block table. It binds 127.0.0.1 — reachable only from this machine. To
+# reach it from elsewhere, put it behind an SSH tunnel:
 #   ssh -L 8787:127.0.0.1:8787 you@host   then open http://127.0.0.1:8787
 ExecStart=/usr/local/bin/ufw-nft dashboard 127.0.0.1:8787
 Restart=on-failure
 RestartSec=3
 
 # --- sandbox ---------------------------------------------------------------
-# The console reads the kernel's tables and, on a loopback-gated request, writes
+# The console reads the kernel's tables and, on a request with the token, writes
 # the contain table (CAP_NET_ADMIN); it also surfaces kernel and journal logs by
 # shelling out to dmesg (CAP_SYSLOG) and journalctl. The capability set is
 # bounded to exactly those two. Because it spawns those diagnostic subprocesses,
@@ -30,6 +31,9 @@ CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYSLOG
 AmbientCapabilities=CAP_NET_ADMIN CAP_SYSLOG
 NoNewPrivileges=yes
 ProtectSystem=strict
+# Its record of who was blocked and why, and the auto-response settings.
+StateDirectory=unified-firewall
+StateDirectoryMode=0750
 ReadWritePaths=/run/unified-firewall /var/log/unified-firewall
 ProtectHome=yes
 ProtectClock=yes

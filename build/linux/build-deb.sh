@@ -163,10 +163,13 @@ correlation = true
 
 [api]
 rest_bind = "127.0.0.1:9600"
-# Replace before distributing policy across hosts (>=32 chars).
-fleet_secret = "CHANGE-ME-before-fleet-use-0000000000000000"
+# Policy from a fleet controller is refused unless you set a secret that both
+# sides share, at least 32 characters (openssl rand -hex 32):
+# fleet_secret = ""
 CONF
-chmod 0644 "$STAGE/etc/unified-firewall/daemon.toml"
+# Not world-readable: secrets are meant to be written into it.
+chmod 0600 "$STAGE/etc/unified-firewall/daemon.toml"
+install -m 0644 "$ROOT/build/linux/never-block.conf" "$STAGE/etc/unified-firewall/never-block.conf"
 
 # Licensing config as a conffile. Installing it turns licensing ON: `ufw-nft
 # apply` (enforcement) then requires an activated key on this machine. Monitor
@@ -346,6 +349,7 @@ CONTROL
 cat > "$STAGE/DEBIAN/conffiles" <<'CONFF'
 /etc/unified-firewall/daemon.toml
 /etc/unified-firewall/license.conf
+/etc/unified-firewall/never-block.conf
 CONFF
 
 # postinst: seed /etc, enable + start services (monitor-safe).
@@ -356,6 +360,11 @@ ETC=/etc/unified-firewall
 SHARE=/usr/share/unified-firewall
 install -d -m 0755 "$ETC/policies" "$ETC/sig-rules" "$ETC/daemon-policy"
 install -d -m 0750 /var/lib/unified-firewall
+
+# Who may change the firewall from the web console: whoever can read this file,
+# and only root can. An existing token is kept.
+[ -s "$ETC/console-token" ] || \
+    ( umask 077; head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n' > "$ETC/console-token" )
 
 # Seed config trees from the package-managed reference copies if empty.
 [ -z "$(ls -A "$ETC/policies" 2>/dev/null)" ] && cp -R "$SHARE/policies/." "$ETC/policies/" || true
@@ -373,6 +382,7 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl enable --now ufw-license-check.timer >/dev/null 2>&1 || \
         echo "note: ufw-license-check.timer did not start — check: journalctl -u ufw-license-check"
     echo "Unified Firewall is running in MONITOR mode. Console: http://127.0.0.1:8787"
+    echo "To change something there you need the token: sudo cat $ETC/console-token"
 else
     echo "Unified Firewall installed (no systemd detected — start services manually)."
 fi

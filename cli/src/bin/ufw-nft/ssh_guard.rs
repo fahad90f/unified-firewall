@@ -11,11 +11,12 @@
 //!   `env_reset` removes it;
 //! * the same variable in the parent processes — absent under tmux or screen,
 //!   whose server is nobody's child;
-//! * established connections held by a running sshd — needs root to read, which
-//!   loading rules needs anyway.
+//! * connections held by an sshd that has let someone in — needs root to read,
+//!   which loading rules needs anyway.
 //!
-//! When in doubt a login is included. A needless refusal costs a minute; a
-//! missed one costs access to the machine.
+//! "Has let someone in" matters. On a public server there is nearly always a
+//! stranger connected to sshd and guessing passwords. Counted as a login, they
+//! would stop every policy that does its job, and be offered an allow rule.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -101,6 +102,36 @@ fn parent_of(pid: u32) -> Option<u32> {
         .ok()
 }
 
+/// The addresses people are logged in from. Unlike [`sessions`] this also works
+/// in the console's sandbox, which may not look into sshd: systemd keeps a file
+/// for every login, with the address in it.
+pub fn clients() -> BTreeSet<IpAddr> {
+    let mut out: BTreeSet<IpAddr> = sessions().into_iter().map(|s| s.client).collect();
+    let files = std::fs::read_dir("/run/systemd/sessions");
+    for f in files.into_iter().flatten().flatten() {
+        let text = std::fs::read_to_string(f.path()).unwrap_or_default();
+        out.extend(
+            text.lines()
+                .filter_map(|l| l.strip_prefix("REMOTE_HOST="))
+                .filter_map(|h| h.trim_matches('"').split('%').next()?.parse().ok())
+                .map(unmap),
+        );
+    }
+    out
+}
+
+/// Whether a process title says that sshd has authenticated someone. It reads
+/// `sshd: alice@pts/0` or `sshd-session: alice@notty` from then on, and
+/// `sshd: [accepted]` or `sshd: alice [priv]` before. dropbear says nothing, so
+/// every connection it holds counts.
+fn is_a_login(comm: &str, title: &str) -> bool {
+    comm.starts_with("dropbear")
+        || (comm.starts_with("sshd")
+            && title
+                .split_once(": ")
+                .is_some_and(|(_, who)| who.contains('@') && !who.contains("[preauth]")))
+}
+
 fn from_sshd_sockets() -> Vec<Session> {
     let inodes = sshd_socket_inodes();
     if inodes.is_empty() {
@@ -121,9 +152,12 @@ fn sshd_socket_inodes() -> BTreeSet<u64> {
     for p in procs.flatten() {
         let dir = p.path();
         // OpenSSH 9.8 split the per-login process out as `sshd-session`.
-        let is_sshd = std::fs::read_to_string(dir.join("comm"))
-            .is_ok_and(|c| c.starts_with("sshd") || c.starts_with("dropbear"));
-        if !is_sshd {
+        let read = |f| std::fs::read(dir.join(f)).unwrap_or_default();
+        let (comm, title) = (read("comm"), read("cmdline"));
+        if !is_a_login(
+            &String::from_utf8_lossy(&comm),
+            &String::from_utf8_lossy(&title),
+        ) {
             continue;
         }
         let Ok(fds) = std::fs::read_dir(dir.join("fd")) else {
@@ -315,6 +349,32 @@ mod tests {
                        action: allow\n    protocol: tcp\n    stateful: false\n";
         let refusal = check(&policy(one_way), NftMode::Exact, &me).unwrap_err();
         assert!(refusal.contains("the replies are dropped"), "{refusal}");
+    }
+
+    #[test]
+    fn only_an_authenticated_connection_is_a_login() {
+        for (comm, title) in [
+            ("sshd", "sshd: root@pts/0"),
+            ("sshd", "sshd: deploy@notty"),
+            ("sshd-session", "sshd-session: alice@pts/1"),
+            ("dropbear", "/usr/sbin/dropbear -F"),
+        ] {
+            assert!(is_a_login(comm, title), "{title}");
+        }
+        for (comm, title) in [
+            (
+                "sshd",
+                "sshd: /usr/sbin/sshd -D [listener] 1 of 10-100 startups",
+            ),
+            ("sshd", "sshd: [accepted]"),
+            ("sshd", "sshd: root [priv]"),
+            ("sshd", "sshd: root [net]"),
+            ("sshd", "sshd: evil@name [preauth]"),
+            ("sshd-session", "sshd-session: unknown [priv]"),
+            ("nginx", "nginx: a@b"),
+        ] {
+            assert!(!is_a_login(comm, title), "{title}");
+        }
     }
 
     #[test]

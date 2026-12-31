@@ -39,7 +39,8 @@ Run it locally as root:
 
     UFW_NETNS_REQUIRE=1 cargo test -p ufw-cli --test server_policy_netns
     UFW_NETNS_REQUIRE=1 cargo test -p ufw-cli --test log_volume_netns
+    UFW_NETNS_REQUIRE=1 cargo test -p ufw-cli --test console_access_netns
 
-One test in `log_volume_netns` reads real kernel log lines back. It needs
+One test in `log_volume_netns` and one in `console_access_netns` read real kernel log lines back. It needs
 `net.netfilter.nf_log_all_netns=1`, which lets every namespace write to the
 machine's kernel log: set it on a disposable machine, and set it back.

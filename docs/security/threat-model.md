@@ -49,22 +49,30 @@ bytes **in the kernel**.
   exactly this reason.
 
 ### A2 — Local unprivileged user
-- **Goals:** read/alter firewall state, reach the one mutating console action,
-  or escalate via the daemon/module.
-- **Surface:** web console (`:8787`, loopback, read-only + one loopback-gated
-  `Contain`), the daemon's local REST (`:9600`), world-readable files.
-- **Mitigations:** console binds loopback and gates the mutating action on the
-  request arriving over loopback; the license store is root-only (`0600`);
+- **Goals:** read/alter firewall state, reach the console actions that change
+  something, or escalate via the daemon/module.
+- **Surface:** web console (`:8787`, loopback), the daemon's local REST
+  (`:9600`), world-readable files. A web page open in a local browser is this
+  adversary too: it can send requests to loopback.
+- **Mitigations:** on both ports being on loopback only allows looking. A change
+  needs the console token (a root-only file the installer generates) or, for the
+  daemon, `api.auth_token` or its root-only control socket. Requests from other
+  sites are refused by `Host`, `Origin` and `Sec-Fetch-Site`. Whoever holds the
+  token still cannot block an address on the never-block list, this host's
+  gateway or the address of a current SSH login; the license store is root-only (`0600`);
   privileged CLIs require root. Optional mTLS + RBAC (`--features tls`) for the
   console when exposed.
-- **Residual risk:** a local user in the loopback trust zone can reach the
-  console's read views and the Contain action; treat console access as
-  privileged.
+- **Residual risk:** every local user can read the console: rules, listeners,
+  connections and denied packets. An operator who sets `loopback_role` in
+  `console-auth.json` gives every local program that role; the console warns
+  about it when it starts.
 
 ### A3 — Attacker on the fleet control plane
 - **Goals:** push a malicious policy to hosts.
 - **Mitigations:** fleet messages are HMAC-authenticated with a per-deployment
-  secret (`fleet_secret`, ≥32 chars) that the installer forces you to change;
+  secret (`fleet_secret`, ≥32 chars). No installer sets one, and without one
+  fleet control is off. The example value that installers used to write is public
+  and is not accepted;
   policy integrity is checked before apply. On a `--features tls` build,
   configuring the fleet signer's public key (`api.fleet_ed25519_pubkey`) makes a
   detached **Ed25519 signature** required in addition to the MAC — the private
@@ -101,8 +109,7 @@ bytes **in the kernel**.
 
 - Defeating an attacker who already has **root on the protected host**.
 - Unbreakable license enforcement (see A4).
-- Protecting the console for an attacker already inside the loopback trust zone
-  without the mTLS build.
+- Hiding what the console shows from other local users without the mTLS build.
 
 ## Fail-safe posture
 

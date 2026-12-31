@@ -158,12 +158,23 @@ anomaly = true
 correlation = true
 
 [api]
+# Answers questions only. Changing something here would need an auth_token;
+# without one that is done over the control socket, which only root can open.
 rest_bind = "127.0.0.1:9600"
-# A fleet key (>=32 chars) turns on the fleet-rollout plane. Replace this with a
-# real shared secret before distributing policy across hosts.
-fleet_secret = "CHANGE-ME-before-fleet-use-0000000000000000"
+# Policy from a fleet controller is refused unless you set a secret that both
+# sides share, at least 32 characters (openssl rand -hex 32):
+# fleet_secret = ""
 EOF
 chmod 0600 "$CONFIG"
+
+# Who may change the firewall from the web console: whoever can read this file,
+# and only root can. An existing token is kept.
+if [ ! -s "$ETC/console-token" ]; then
+    echo "==> creating the console token ($ETC/console-token, root only)"
+    ( umask 077; head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n' > "$ETC/console-token" )
+fi
+[ -e "$ETC/never-block.conf" ] || \
+    install -m 0644 "$HERE/build/linux/never-block.conf" "$ETC/never-block.conf"
 
 # --- Kernel module (identity-aware + DPI ENFORCEMENT) via DKMS -------------
 # The packet layer (nftables) works without this; the module only adds the
@@ -272,6 +283,8 @@ echo
 if have_systemd; then
     echo "  it all starts automatically on every boot — nothing to launch by hand."
     echo "  open the dashboard:  http://127.0.0.1:8787   (it's already up)"
+    echo "  to change something there you need the token:  sudo cat $ETC/console-token"
+    echo "  addresses it must never block:                 $ETC/never-block.conf"
 else
     echo "  sudo firewall                       open the dashboard — every layer should read ACTIVE"
 fi

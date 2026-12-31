@@ -5,8 +5,9 @@
 //! denied/alerted packet history, attack classification, and this host's
 //! listeners and connections. The server is std-only — TcpListener, a
 //! thread per connection — in keeping with the workspace's zero-dependency
-//! rule, and read-only by design: there is no endpoint that mutates
-//! anything. It binds loopback unless told otherwise and says so loudly
+//! rule. Anyone who can connect may look; the few endpoints that change
+//! something need the token (see `rbac.rs`), and pages of other sites are
+//! turned away. It binds loopback unless told otherwise and says so loudly
 //! when told otherwise.
 
 mod attacks;
@@ -22,6 +23,7 @@ mod honeypot;
 mod ids;
 mod lint;
 mod network;
+mod never_block;
 mod pcap;
 mod ports;
 mod rbac;
@@ -37,6 +39,7 @@ use std::net::TcpListener;
 pub use tls::TlsOptions;
 
 use ufw_shared::json::JsonWriter;
+use ufw_shared::web_guard::{self, Browser};
 
 use crate::state;
 
@@ -65,7 +68,7 @@ pub fn serve(bind: &str, tls_opts: &TlsOptions) -> Result<(), String> {
 
     let scheme = if acceptor.is_some() { "https" } else { "http" };
     println!("dashboard: {scheme}://{local}/");
-    println!("  live rules, denied packets, attack analysis, listeners; read-only.");
+    println!("  live rules, denied packets, attack analysis, listeners.");
     if acceptor.is_some() {
         println!(
             "  \u{1f512} TLS on, with mTLS: a client certificate that chains to your --tls-client-ca\n     \
@@ -83,6 +86,19 @@ pub fn serve(bind: &str, tls_opts: &TlsOptions) -> Result<(), String> {
             "  \u{26a0} not running as root: nft and the kernel log are likely unreadable,\n     \
              so the page will show errors instead of live data. Run with sudo."
         );
+    }
+    match rbac::token_file() {
+        Ok(_) => println!("  changes need the token in {}", rbac::TOKEN_FILE),
+        Err(e) => println!("  \u{26a0} no token, so nothing can be changed from the page: {e}"),
+    }
+    if rbac::loopback_role() != rbac::Role::Viewer {
+        println!(
+            "  \u{26a0} `loopback_role` in console-auth.json lets every program on this host, and \
+             not only\n     root, change the firewall without a token."
+        );
+    }
+    for line in never_block::configured().1 {
+        println!("  \u{26a0} never-block.conf: `{line}` is not an address and protects nothing");
     }
     if respond::is_enabled() {
         println!("  auto-response: ENABLED — matching sources will be contained automatically.");
@@ -124,6 +140,10 @@ pub fn serve(bind: &str, tls_opts: &TlsOptions) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// What a caller without the right role is told.
+const NEEDS_TOKEN: &str = "{\"ok\":false,\"needs_token\":true,\"error\":\"this needs the \
+                           console token: sudo cat /etc/unified-firewall/console-token\"}";
 
 fn is_root() -> bool {
     std::fs::read_to_string("/proc/self/status")
@@ -209,6 +229,12 @@ fn handle(mut stream: tls::Stream) -> std::io::Result<()> {
     // Either resolves to a role via console-auth.json; otherwise loopback decides.
     let cert_fp = stream.client_fingerprint();
     let token = rbac::bearer(&request);
+    let browser = Browser {
+        host: header(&request, "host"),
+        origin: header(&request, "origin"),
+        fetch_site: header(&request, "sec-fetch-site"),
+        opens_page: false,
+    };
     let RequestHead {
         method,
         route,
@@ -235,6 +261,22 @@ fn handle(mut stream: tls::Stream) -> std::io::Result<()> {
                 "application/json",
                 "{\"error\":\"invalid token\"}",
             );
+        }
+    }
+
+    // A decoy is there for strangers and has nothing to protect. Everything else
+    // answers only the console's own page and programs that are not browsers.
+    if !honeypot::is_decoy(route) {
+        let browser = Browser {
+            opens_page: method == "GET" && matches!(route, "/" | "/index.html"),
+            ..browser
+        };
+        if let Err(why) = web_guard::check(&browser, &rbac::allowed_hosts()) {
+            let body = format!(
+                "{{\"ok\":false,\"error\":\"{why}; if it is your own name for this console, \
+                 list it under allowed_hosts in console-auth.json\"}}"
+            );
+            return respond(&mut stream, 403, "application/json", &body);
         }
     }
 
@@ -287,6 +329,17 @@ fn handle(mut stream: tls::Stream) -> std::io::Result<()> {
             let active = query
                 .split('&')
                 .any(|kv| kv == "scan=1" || kv == "scan=true");
+            // A scan sends packets to every neighbour, as root.
+            if active
+                && !rbac::authorize(
+                    from_loopback,
+                    token.as_deref(),
+                    cert_fp.as_deref(),
+                    rbac::Action::Capture,
+                )
+            {
+                return respond(&mut stream, 403, "application/json", NEEDS_TOKEN);
+            }
             let body = network_json(active);
             respond(&mut stream, 200, "application/json", &body)
         }
@@ -301,21 +354,14 @@ fn handle(mut stream: tls::Stream) -> std::io::Result<()> {
             respond(&mut stream, 200, "application/json", &w.finish())
         }
         ("POST", "/api/contain") | ("POST", "/api/release") => {
-            // A mutating surface. Authorize by role: loopback (or a responder/
-            // admin token) may contain; a bare remote caller is read-only, so an
-            // exposed dashboard can never be used to inject blocks remotely.
+            // A mutating surface: a responder or admin token, or a certificate.
             if !rbac::authorize(
                 from_loopback,
                 token.as_deref(),
                 cert_fp.as_deref(),
                 rbac::Action::Contain,
             ) {
-                return respond(
-                    &mut stream,
-                    403,
-                    "application/json",
-                    "{\"ok\":false,\"error\":\"containment requires responder or admin (loopback, or a bearer token)\"}",
-                );
+                return respond(&mut stream, 403, "application/json", NEEDS_TOKEN);
             }
             let ip = qget(query, "ip").unwrap_or_default();
             let result = if route == "/api/contain" {
@@ -351,12 +397,7 @@ fn handle(mut stream: tls::Stream) -> std::io::Result<()> {
                 cert_fp.as_deref(),
                 rbac::Action::Capture,
             ) {
-                return respond(
-                    &mut stream,
-                    403,
-                    "application/json",
-                    "{\"ok\":false,\"error\":\"packet capture requires admin (loopback, or an admin bearer token)\"}",
-                );
+                return respond(&mut stream, 403, "application/json", NEEDS_TOKEN);
             }
             let ip = qget(query, "ip").unwrap_or_default();
             let n = qget(query, "n")
@@ -379,19 +420,14 @@ fn handle(mut stream: tls::Stream) -> std::io::Result<()> {
             respond(&mut stream, 200, "application/json", &body)
         }
         ("POST", "/api/autoresponse") | ("POST", "/api/autoresponse/rule") => {
-            // Mutating configuration: admin only (loopback or an admin token).
+            // Mutating configuration: admin only.
             if !rbac::authorize(
                 from_loopback,
                 token.as_deref(),
                 cert_fp.as_deref(),
                 rbac::Action::Configure,
             ) {
-                return respond(
-                    &mut stream,
-                    403,
-                    "application/json",
-                    "{\"ok\":false,\"error\":\"changing auto-response requires admin (loopback, or an admin bearer token)\"}",
-                );
+                return respond(&mut stream, 403, "application/json", NEEDS_TOKEN);
             }
             let ok = if route == "/api/autoresponse" {
                 match qget(query, "enabled") {
@@ -430,12 +466,7 @@ fn handle(mut stream: tls::Stream) -> std::io::Result<()> {
                 cert_fp.as_deref(),
                 rbac::Action::Configure,
             ) {
-                return respond(
-                    &mut stream,
-                    403,
-                    "application/json",
-                    "{\"ok\":false,\"error\":\"changing honeypot auto-contain requires admin (loopback, or an admin bearer token)\"}",
-                );
+                return respond(&mut stream, 403, "application/json", NEEDS_TOKEN);
             }
             let ok = match qget(query, "enabled") {
                 Some(v) => honeypot::set_contain_enabled(is_truthy(&v)).is_ok(),
@@ -502,6 +533,17 @@ fn parse_request_head(request: &str) -> RequestHead<'_> {
         query,
         user_agent,
     }
+}
+
+/// The value of one header, its name in any case.
+fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+    request
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim())
 }
 
 /// A query flag is true unless it is explicitly a false-ish value.

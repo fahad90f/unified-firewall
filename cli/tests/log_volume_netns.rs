@@ -122,14 +122,7 @@ echo "counted=$(hits no-range)"
 
 #[test]
 fn the_detectors_see_through_the_noise_in_the_real_kernel_log() {
-    // Namespaces log to the kernel log only if the machine allows it.
-    let allowed = std::fs::read_to_string("/proc/sys/net/netfilter/nf_log_all_netns");
-    if !matches!(&allowed, Ok(v) if v.trim() == "1") {
-        assert!(
-            std::env::var("UFW_NETNS_REQUIRE").as_deref() != Ok("1"),
-            "needs `sysctl -w net.netfilter.nf_log_all_netns=1` on a disposable machine"
-        );
-        eprintln!("skipping: net.netfilter.nf_log_all_netns is not 1");
+    if !lab::kernel_log_is_readable() {
         return;
     }
     let _turn = KERNEL_LOG.lock().unwrap_or_else(|e| e.into_inner());

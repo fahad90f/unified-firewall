@@ -124,8 +124,13 @@ been received yet — this section is where reporters will be listed as they are
   identity/DPI enforcement, do not build/load it — the packet layer stands alone.
 - Under **Secure Boot**, an unsigned out-of-tree `ufw.ko` will not load
   (fail-closed). Sign it with an enrolled MOK, or leave the module off.
-- The web console binds **loopback only** and is read-only apart from one
-  loopback-gated action. Do not expose it; if you must, front it with the mTLS +
+- The web console binds **loopback only**. Every program on the host can read it;
+  a change needs the token in `/etc/unified-firewall/console-token`, which only
+  root can read, and pages of other sites are refused. An address on the
+  never-block list (`/etc/unified-firewall/never-block.conf`), the gateway and
+  the address of a current SSH login cannot be blocked by the button, the
+  auto-response engine or the honeypot. `cli/tests/console_access_netns.rs`
+  tests each of these. Do not expose the console; if you must, front it with the mTLS +
   RBAC build (`--features tls`) and an SSH tunnel — never a bare port.
 - The licensing signing secret and the Supabase service-role key are
   **server-side only** and never shipped in the client or the `.deb`.

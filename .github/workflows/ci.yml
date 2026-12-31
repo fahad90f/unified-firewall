@@ -174,6 +174,12 @@ jobs:
           sudo modprobe nf_log_syslog || true
           sudo sysctl -w net.netfilter.nf_log_all_netns=1
           sudo -E env "PATH=$PATH" cargo test -p ufw-cli --test log_volume_netns
+      # An unprivileged program, a web page of another site, and an automatic
+      # rule each try to change the firewall or to block the site's own proxy.
+      - name: Who can control the firewall
+        env:
+          UFW_NETNS_REQUIRE: "1"
+        run: sudo -E env "PATH=$PATH" cargo test -p ufw-cli --test console_access_netns
       - name: Real-packet enforcement in a throwaway netns
         env:
           UFW_NFT_REQUIRE: "1"
