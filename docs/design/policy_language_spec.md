@@ -144,6 +144,22 @@ chain of a default-deny policy. Three consequences are worth knowing:
 * A default-allow policy does not get the line. Its replies pass anyway, and its
   deny and alert rules keep seeing every packet.
 
+### What `log: true` writes
+
+In nftables, denied packets and alerts go to the kernel log, one line each, as
+`ufw#deny#<rule>` or `ufw#alert#<rule>`. The log is a sample; the counters shown
+by `ufw-nft status` and the console are exact.
+
+* An alert describes traffic that is allowed, so it logs only the first packet of
+  a connection. A denial logs any packet.
+* One remote address can write a burst of 100 lines and then one per second. That
+  is enough for every threshold the console's detectors use, and it keeps a flood
+  or a busy upstream from hiding everybody else.
+* All denials together can write a burst of 500 lines and then two per second, and
+  all alerts together the same. That is at most about 40 MB a day for each of the
+  two, per copy of the log your system keeps.
+* An `allow` rule writes nothing, whatever `log` says.
+
 ### Endpoints
 
 ```yaml

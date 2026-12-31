@@ -113,7 +113,7 @@ pub fn classify(events: &[Event]) -> Vec<Attack> {
                     severity,
                     format!("{title} from {src}"),
                     format!(
-                        "{src} made {} blocked attempts on {}. {}",
+                        "{src} made at least {} blocked attempts on {}. {}",
                         hits.len(),
                         label_ports(&ports_v).join(", "),
                         why
@@ -144,7 +144,7 @@ pub fn classify(events: &[Event]) -> Vec<Attack> {
                     "high",
                     format!("Repeated attack on {} from {src}", ports::label(port)),
                     format!(
-                        "{src} hit port {} {n} times in {}. Repeated connections to one \
+                        "{src} hit port {} at least {n} times in {}. Repeated connections to one \
                          blocked service are usually credential guessing or an exploit \
                          being retried; none of them got through.",
                         ports::label(port),
@@ -165,7 +165,7 @@ pub fn classify(events: &[Event]) -> Vec<Attack> {
                 "medium",
                 format!("ICMP flood from {src}"),
                 format!(
-                    "{src} sent {icmp} blocked ICMP packets — ping sweeping at best, a \
+                    "{src} sent at least {icmp} blocked ICMP packets — ping sweeping at best, a \
                      flood at worst."
                 ),
                 &[],
@@ -197,7 +197,7 @@ pub fn classify(events: &[Event]) -> Vec<Attack> {
             severity: "high".into(),
             title: format!("Outbound traffic blocked by `{rule}`"),
             detail: format!(
-                "A process on this machine tried {} outbound connection(s) to {} \
+                "A process on this machine tried at least {} outbound connection(s) to {} \
                  destination(s) that the policy forbids. Blocked egress is worth \
                  investigating: it is how exfiltration, worms, and misconfigured \
                  software look from the firewall's seat.",
@@ -224,7 +224,7 @@ pub fn classify(events: &[Event]) -> Vec<Attack> {
             severity: "info".into(),
             title: "Traffic flagged for audit".into(),
             detail: format!(
-                "{} packet(s) matched the policy's alert rules — traffic that is \
+                "{} logged connection(s) matched the policy's alert rules — traffic that is \
                  allowed for now but that a finished policy should name explicitly.",
                 alerts.len(),
             ),

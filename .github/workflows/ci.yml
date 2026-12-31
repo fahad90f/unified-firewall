@@ -164,6 +164,16 @@ jobs:
         env:
           UFW_NETNS_REQUIRE: "1"
         run: sudo -E env "PATH=$PATH" cargo test -p ufw-cli --test server_policy_netns
+      # What reaches the kernel log under ordinary traffic and under a flood, and
+      # whether the detectors still find the attack in it. The sysctl lets a
+      # namespace write to this disposable runner's kernel log.
+      - name: Log volume, and the detectors that read the log
+        env:
+          UFW_NETNS_REQUIRE: "1"
+        run: |
+          sudo modprobe nf_log_syslog || true
+          sudo sysctl -w net.netfilter.nf_log_all_netns=1
+          sudo -E env "PATH=$PATH" cargo test -p ufw-cli --test log_volume_netns
       - name: Real-packet enforcement in a throwaway netns
         env:
           UFW_NFT_REQUIRE: "1"

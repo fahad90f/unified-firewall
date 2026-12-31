@@ -22,7 +22,7 @@ pub struct Finding {
 /// A terminal verdict decides the packet's fate; a non-terminal one (log/alert
 /// via `continue`) lets it fall through to later rules.
 fn is_terminal(verdict: &str) -> bool {
-    matches!(verdict, "accept" | "drop" | "reject")
+    matches!(verdict, "accept" | "allow-inspect" | "drop" | "reject")
 }
 
 /// Normalize a match expression for equality: lower-case, whitespace-collapsed.

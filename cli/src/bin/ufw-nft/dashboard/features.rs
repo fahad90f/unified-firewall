@@ -8,12 +8,7 @@
 //! Detection is best-effort and read-only: a missing file or an nft that will
 //! not answer degrades to "unknown/off", never a crash.
 
-use std::process::Command;
-use std::time::Duration;
-
 use ufw_shared::json::JsonWriter;
-
-use super::bounded;
 
 /// Is the `ufw` kernel module currently loaded?
 fn module_loaded() -> bool {
@@ -39,14 +34,14 @@ fn module_available() -> bool {
         .unwrap_or(false)
 }
 
-/// Is a rate-limit rule live in the running `inet ufw` table?
+/// Is a rate-limit rule live in the running `inet ufw` table? Asked of the
+/// parsed rules: every logging rule's log line has a limit of its own.
 fn rate_limit_active() -> bool {
-    let mut cmd = Command::new("nft");
-    cmd.args(["list", "table", "inet", "ufw"]);
-    match bounded::run_bounded(cmd, Duration::from_millis(800)) {
-        Ok(out) => String::from_utf8_lossy(&out.stdout).contains("limit rate"),
-        Err(_) => false,
-    }
+    super::ruleset::load()
+        .chains
+        .iter()
+        .flat_map(|c| &c.rules)
+        .any(|r| r.rate_limit.is_some())
 }
 
 /// Status string plus an optional live detail for the licensing feature.

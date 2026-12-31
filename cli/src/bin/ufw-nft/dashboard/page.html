@@ -1955,7 +1955,7 @@ function renderRules(chains){
     rows.push(`<tr class="subhead"><td colspan="7"><b>${esc(c.name)}</b> <span class="why">default ${esc(c.policy)} — ${c.policy==="drop"?"anything no rule allows is denied":"anything no rule denies is allowed"}</span></td></tr>`);
     const rs=c.rules.slice().sort((a,b)=>{ const k=ruleSort; return ruleDesc?(b[k]||0)-(a[k]||0):(a[k]||0)-(b[k]||0); });
     for(const r of rs){ total++;
-      const v=(r.verdict==="drop"||r.verdict==="reject")?"deny":r.verdict==="accept"?"accept":"alert";
+      const v=(r.verdict==="drop"||r.verdict==="reject")?"deny":(r.verdict==="accept"||r.verdict==="allow-inspect")?"accept":"alert";
       const services=(r.services||[]).map(s=>`${esc(s.name)}${s.risk?`<div class="risk">${esc(s.risk)}</div>`:""}`).join(", ")||"<span class='muted'>—</span>";
       const w=Math.round(100*(r.packets||0)/maxHits);
       rows.push(`<tr>

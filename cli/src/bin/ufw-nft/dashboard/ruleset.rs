@@ -16,7 +16,8 @@ pub struct RuleView {
     pub name: String,
     /// The match expressions, verbatim (e.g. `tcp dport { 21, 23 }`).
     pub matchers: String,
-    /// "accept" | "drop" | "reject" | "alert" | "continue".
+    /// "accept" | "drop" | "reject" | "alert" | "continue", or "allow-inspect"
+    /// for a permit that a later stage's chain may still overrule.
     pub verdict: String,
     /// Whether the rule logs, and as what (`deny` / `alert`), from the
     /// structured `ufw#<kind>#<rule> ` prefix.
@@ -47,7 +48,8 @@ pub fn load() -> Ruleset {
     // Bounded: a wedged `nft` (contending on the kernel nftables lock during a
     // concurrent apply) must not park this request past the dashboard's poll.
     let mut cmd = Command::new("nft");
-    cmd.args(["list", "table", "inet", "ufw"]);
+    // Terse: the rate-limit sets can hold one entry per address in a flood.
+    cmd.args(["-t", "list", "table", "inet", "ufw"]);
     let out = super::bounded::run_bounded(cmd, std::time::Duration::from_secs(2));
     match out {
         Ok(o) if o.status.success() => Ruleset {
@@ -86,6 +88,9 @@ pub fn load() -> Ruleset {
 
 pub fn parse(text: &str) -> Vec<ChainView> {
     let mut chains: Vec<ChainView> = Vec::new();
+    // What the log line above says about the rule below: its kind, and the name
+    // of the rule once seen (a rule can take one line per address family).
+    let mut logged: Option<(String, Option<String>)> = None;
     for raw in text.lines() {
         let line = raw.trim();
         if let Some(rest) = line.strip_prefix("chain ") {
@@ -109,10 +114,32 @@ pub fn parse(text: &str) -> Vec<ChainView> {
         if line.is_empty() || line == "}" || line.starts_with('#') || line.starts_with("table ") {
             continue;
         }
-        chain.rules.push(parse_rule(line));
+        let mut rule = parse_rule(line);
+        // A log line decides nothing and has no name. It is part of its rule.
+        if rule.name.is_empty() && rule.log_kind.is_some() {
+            logged = rule.log_kind.map(|kind| (kind, None));
+            continue;
+        }
+        if let Some((kind, name)) = &mut logged {
+            if *name.get_or_insert_with(|| rule.name.clone()) == rule.name {
+                rule.log_kind = Some(kind.clone());
+                if rule.verdict == "continue" && kind == "alert" {
+                    rule.verdict = "alert".into();
+                }
+            } else {
+                logged = None;
+            }
+        }
+        chain.rules.push(rule);
     }
+    // The tail of a logged rate limit, not a chain a packet can start in. Its
+    // drop was counted where the packet left the rule.
+    chains.retain(|c| !c.name.starts_with(OVER_LIMIT));
     chains
 }
+
+/// Prefix of the chain that logs and drops what a `per_source` limit refuses.
+const OVER_LIMIT: &str = "over_limit_";
 
 fn parse_rule(line: &str) -> RuleView {
     // Split the trailing comment off first so a rule name containing a
@@ -174,6 +201,15 @@ fn parse_rule(line: &str) -> RuleView {
             break;
         }
     }
+    if let Some(i) = head.rfind("goto ") {
+        if head[i + 5..].starts_with(OVER_LIMIT) {
+            verdict = "drop".to_string();
+            log_kind = Some("deny".to_string());
+        } else {
+            verdict = "allow-inspect".to_string();
+        }
+        head = head[..i].trim_end().to_string();
+    }
     if verdict == "continue" && log_kind.as_deref() == Some("alert") {
         verdict = "alert".to_string();
     }
@@ -198,6 +234,7 @@ fn parse_rule(line: &str) -> RuleView {
 fn extract_rate_limit(matchers: &str) -> Option<String> {
     let i = matchers.find("limit rate ")?;
     let tail = &matchers[i + "limit rate ".len()..];
+    let tail = tail.strip_prefix("over ").unwrap_or(tail);
     let mut spec = String::new();
     for word in tail.split_whitespace() {
         if word == "packets" || word == "accept" || word == "drop" {
@@ -302,6 +339,74 @@ mod tests {
         assert_eq!(alert.log_kind.as_deref(), Some("alert"));
         assert_eq!(alert.packets, 2);
         assert_eq!(alert.dports, vec![5432]);
+    }
+
+    /// As `nft list` prints what the compiler emits today: the log on its own
+    /// line in front of the rule, once per address family.
+    const SPLIT: &str = r#"table inet ufw {
+	limit log_deny {
+		rate 2/second burst 500 packets
+	}
+
+	set log_deny_v4 {
+		type ipv4_addr
+		size 65535
+		flags dynamic,timeout
+		timeout 2m
+	}
+
+	chain over_limit_0000000a {
+		update @log_deny_v4 { ip saddr limit rate 1/second burst 100 packets } limit name "log_deny" log prefix "ufw#deny#ssh "
+		counter packets 4 bytes 240 drop comment "ssh"
+	}
+
+	chain input {
+		type filter hook input priority filter; policy drop;
+		tcp dport 23 update @log_deny_v4 { ip saddr limit rate 1/second burst 100 packets } limit name "log_deny" log prefix "ufw#deny#telnet "
+		tcp dport 23 update @log_deny_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate 1/second burst 100 packets } limit name "log_deny" log prefix "ufw#deny#telnet "
+		tcp dport 23 counter packets 9000 bytes 540000 drop comment "telnet"
+		tcp dport 5432 ct state new update @log_alert_v4 { ip saddr limit rate 1/second burst 100 packets } limit name "log_alert" log prefix "ufw#alert#db "
+		tcp dport 5432 counter packets 8 bytes 480 comment "db"
+		tcp dport 22 ct state new add @limit_0000000a_v4 { ip saddr limit rate over 10/minute burst 5 packets } counter packets 4 bytes 240 goto over_limit_0000000a comment "ssh"
+		tcp dport 22 counter packets 6 bytes 360 accept comment "ssh"
+		tcp dport 443 counter packets 1 bytes 60 goto input_after_packet comment "web"
+	}
+}"#;
+
+    #[test]
+    fn a_log_line_is_part_of_its_rule_and_not_a_rule() {
+        let chains = parse(SPLIT);
+        assert_eq!(chains.len(), 1, "the over-limit tail is not a chain");
+        let seen: Vec<_> = chains[0]
+            .rules
+            .iter()
+            .map(|r| {
+                (
+                    r.name.as_str(),
+                    r.verdict.as_str(),
+                    r.packets,
+                    r.log_kind.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("telnet", "drop", 9000, Some("deny")),
+                ("db", "alert", 8, Some("alert")),
+                ("ssh", "drop", 4, Some("deny")),
+                ("ssh", "accept", 6, None),
+                ("web", "allow-inspect", 1, None),
+            ]
+        );
+        // Only the rule that limits traffic reports a limit, not those that log.
+        let limits: Vec<_> = chains[0]
+            .rules
+            .iter()
+            .filter_map(|r| r.rate_limit.as_deref())
+            .collect();
+        assert_eq!(limits, ["10/minute burst 5"]);
+        assert_eq!(chains[0].rules[4].matchers, "tcp dport 443");
     }
 
     #[test]

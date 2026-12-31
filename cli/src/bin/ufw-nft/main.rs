@@ -747,7 +747,7 @@ fn cmd_knock(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_status() -> Result<(), String> {
-    let out = nft_run(&["list", "table", "inet", "ufw"])?;
+    let out = nft_run(&["-t", "list", "table", "inet", "ufw"])?;
     if out.status.success() {
         print!("{}", String::from_utf8_lossy(&out.stdout));
         Ok(())
@@ -968,17 +968,9 @@ fn counter_line(line: &str) -> String {
             return format!("{}counter {}{comment}", &head[..i], &head[i..]);
         }
     }
-    // An alert rule has no verdict: its last statement is the log itself
-    // (`… log prefix "ufw#alert#name "`). Count it too, so `status` and the
-    // dashboard show how often the alert fired.
-    if head.ends_with('"')
-        && head.contains(" log prefix \"")
-        && !head.contains("counter log prefix \"")
-    {
-        if let Some(i) = head.rfind("log prefix \"") {
-            return format!("{}counter {}{comment}", &head[..i], &head[i..]);
-        }
-    }
+    // What is left alone: an alert's own line, which is a counter already, and
+    // the log lines. Those are rate limited, so a counter there would show a
+    // number that looks like the rule's traffic and is only a sample of it.
     line.to_string()
 }
 
@@ -1101,15 +1093,16 @@ table inet ufw {
     }
 
     #[test]
-    fn alert_rules_get_counters_on_their_log_statement() {
-        let line =
-            "        tcp dport { 5432 } log prefix \"ufw#alert#watch-db \" comment \"watch-db\"";
-        let once = counter_line(line);
-        assert!(
-            once.contains("counter log prefix \"ufw#alert#watch-db \""),
-            "{once}"
-        );
-        assert_eq!(counter_line(&once), once, "must be idempotent");
+    fn alert_rules_are_counted_once_and_not_on_the_sampled_log_line() {
+        let policy = "version: 1\nmetadata:\n  name: t\nrules:\n  - id: watch-db\n    \
+                      layer: packet\n    action: alert\n    protocol: tcp\n";
+        let c = ufw_policy_lang::compile_str("t", policy, &Default::default());
+        let nft = add_counters(&nft_ruleset(&c.policy.unwrap(), NftMode::Exact));
+        assert!(nft.contains("counter comment \"watch-db\""), "{nft}");
+        for line in nft.lines().filter(|l| l.contains("log prefix")) {
+            assert!(!line.contains("counter"), "{line}");
+        }
+        assert_eq!(add_counters(&nft), nft, "must be idempotent");
     }
 
     #[test]

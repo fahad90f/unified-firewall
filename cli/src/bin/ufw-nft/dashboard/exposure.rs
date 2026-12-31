@@ -71,7 +71,7 @@ fn is_public_service(port: u16) -> bool {
 
 /// Whether a rule admits (rather than blocks) the traffic it matches.
 fn admits(verdict: &str) -> bool {
-    matches!(verdict, "accept" | "continue" | "alert")
+    matches!(verdict, "accept" | "allow-inspect" | "continue" | "alert")
 }
 
 /// Pull the source scope out of matcher text: `ip saddr { 10.30.0.0/24 } …`
