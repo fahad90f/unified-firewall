@@ -10,16 +10,9 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 fn binary() -> PathBuf {
-    let mut path = std::env::current_exe().expect("test executable path");
-    path.pop();
-    if path.ends_with("deps") {
-        path.pop();
-    }
-    path.join(if cfg!(windows) {
-        "ufw-nft.exe"
-    } else {
-        "ufw-nft"
-    })
+    // The exact path cargo built, rather than a guess from the test
+    // executable's own location (see cli_integration_tests.rs).
+    PathBuf::from(env!("CARGO_BIN_EXE_ufw-nft"))
 }
 
 fn run(args: &[&str]) -> Output {

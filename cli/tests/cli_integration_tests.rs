@@ -64,16 +64,10 @@ impl Drop for Fixture {
 
 /// Locate the built binary next to the integration test executable.
 fn binary() -> PathBuf {
-    let mut path = std::env::current_exe().expect("test executable path");
-    path.pop(); // the test binary's own name
-    if path.ends_with("deps") {
-        path.pop();
-    }
-    path.join(if cfg!(windows) {
-        "ufwctl.exe"
-    } else {
-        "ufwctl"
-    })
+    // Cargo hands integration tests the exact path of the binary it built. The
+    // previous version derived it from the test executable's own location, which
+    // stopped working when cargo moved test executables out of `deps/`.
+    PathBuf::from(env!("CARGO_BIN_EXE_ufwctl"))
 }
 
 fn run(args: &[&str]) -> Output {
