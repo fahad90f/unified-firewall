@@ -118,6 +118,56 @@ step_policy_after_reboot() {
     is "443 from a visitor" "$(reach $VISITOR 443)" no
 }
 
+# The daily update of Cloudflare's list, as systemd runs it, against a pretend API.
+step_cloudflare() {
+    network
+    is "its timer is" "$(systemctl is-enabled ufw-cloudflare.timer)" disabled
+    api=104.16.132.229 new=185.193.0.9
+    for a in $api $new; do ip -n internet addr add $a/32 dev net0; done
+    cp /etc/hosts /src/hosts; echo "$api api.cloudflare.com" >> /etc/hosts
+    ( cd /src; ec="-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes"
+      openssl req -x509 $ec -days 2 -keyout ca.key -out ca.pem -subj /CN=test
+      openssl req $ec -keyout api.key -out api.csr -subj /CN=api.cloudflare.com
+      echo 'subjectAltName=DNS:api.cloudflare.com' > api.ext
+      openssl x509 -req -in api.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 \
+          -extfile api.ext -out api.pem ) 2>/dev/null
+    systemctl set-environment CURL_CA_BUNDLE=/src/ca.pem
+    mkdir -p /src/client/v4
+    # answer <range…>: what the API says from now on.
+    answer() {
+        v4= v6=
+        for r in "$@"; do case $r in *:*) v6="$v6,\"$r\"" ;; *) v4="$v4,\"$r\"" ;; esac; done
+        printf 'HTTP/1.0 200 OK\r\n\r\n{"result":{"ipv4_cidrs":[%s],"ipv6_cidrs":[%s]},"success":true}' \
+            "${v4#,}" "${v6#,}" > /src/client/v4/ips
+    }
+    ( cd /src && exec setsid ip netns exec internet openssl s_server -quiet -HTTP -accept $api:443 \
+          -cert api.pem -key api.key </dev/null >/dev/null 2>&1 ) &
+    sleep 1
+    list=$(grep -v '^#' /src/shared/src/cloudflare-ips.conf)
+    is "443 from the new range, before" "$(reach $new 443)" no
+    answer $list 185.193.0.0/20
+    systemctl start ufw-cloudflare; is "the update ends with" "$?" 0
+    is "443 from the new range" "$(reach $new 443)" yes
+    is "443 from the proxy" "$(reach $CLOUDFLARE 443)" yes
+    is "443 from a visitor" "$(reach $VISITOR 443)" no
+    answer 0.0.0.0/0 ::/0
+    systemctl start ufw-cloudflare 2>/dev/null; is "a list of everybody ends with" "$?" 1
+    is "443 from a visitor, still" "$(reach $VISITOR 443)" no
+    is "443 from the new range, still" "$(reach $new 443)" yes
+    check "the log says why" sh -c 'journalctl -u ufw-cloudflare | grep -q "0.0.0.0/0 is too wide"'
+    journalctl -u ufw-cloudflare --no-pager -o cat >"$REPORT"
+    systemctl reset-failed ufw-cloudflare; systemctl unset-environment CURL_CA_BUNDLE
+    cat /src/hosts > /etc/hosts
+}
+
+step_after_update() {
+    network
+    up_and_running
+    ip -n internet addr add 185.193.0.9/32 dev net0
+    is "443 from the new range" "$(reach 185.193.0.9 443)" yes
+    is "443 from a visitor" "$(reach $VISITOR 443)" no
+}
+
 step_reinstall() {
     policy=/etc/unified-firewall/policies/server/web_server_behind_proxy.yaml
     echo "# my change" >> $policy
@@ -171,6 +221,7 @@ step_deb() {
     is "rules without a key" "$(nft list tables | grep 'inet ufw')" ""
     check_not "no kernel module was built" ls -d /var/lib/dkms/unified-firewall
     is "the WAF is" "$(systemctl is-enabled ufw-waf)" disabled
+    is "the timer for Cloudflare's list is" "$(systemctl is-enabled ufw-cloudflare.timer)" disabled
     is "the token is for" "$(stat -c '%a %U' /etc/unified-firewall/console-token)" "600 root"
     dpkg --purge unified-firewall >"$REPORT" 2>&1; is "dpkg --purge ends with" "$?" 0
     left_behind

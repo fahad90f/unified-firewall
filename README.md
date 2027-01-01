@@ -144,6 +144,9 @@ sudo firewall confirm                         # from a second SSH session, to ke
 [`policies/server/web_server_behind_proxy.yaml`](policies/server/web_server_behind_proxy.yaml)
 opens 80 and 443 to Cloudflare's address ranges only, rate limits SSH per source
 address, and allows outbound DNS, NTP, HTTP and HTTPS. It needs no kernel module.
+The policy, the WAF and the console share one list of those ranges;
+`sudo firewall cloudflare update` fetches and checks the current one, and a timer
+that is off by default does so every day.
 Read the comments at the top of the file first: they say what it will block.
 
 Each application can be limited to what it needs: an outbound rule with

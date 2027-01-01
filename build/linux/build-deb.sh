@@ -10,6 +10,8 @@
 #   /usr/bin/{ufw-nft,ufwctl,ufw-daemon,ufw-waf,firewall}
 #   /lib/systemd/system/{firewall-policy,ufw-daemon,ufw-waf,ufw-nft}.service
 #   /lib/systemd/system/ufw-license-check.{service,timer}  (periodic re-check)
+#   /lib/systemd/system/ufw-cloudflare.{service,timer}  (off; keeps the list of
+#                                                Cloudflare's addresses current)
 #   /usr/share/unified-firewall/{policies,sig-rules}      (package-managed refs)
 #   /usr/src/unified-firewall-<version>/                  (kernel module source; built only on request)
 #   /etc/unified-firewall/daemon.toml                     (monitor-mode conffile)
@@ -89,14 +91,15 @@ sed 's#/usr/local/bin/ufw-nft#/usr/bin/ufw-nft#g' "$ROOT/build/linux/firewall.sh
 chmod 0755 "$STAGE/usr/bin/firewall"
 
 # systemd units, with ExecStart paths moved to /usr/bin.
-for u in firewall-policy ufw-daemon ufw-waf ufw-nft ufw-license-check; do
+for u in firewall-policy ufw-daemon ufw-waf ufw-nft ufw-license-check ufw-cloudflare; do
     sed 's#/usr/local/bin/#/usr/bin/#g' "$ROOT/build/linux/$u.service" \
         > "$STAGE/lib/systemd/system/$u.service"
     chmod 0644 "$STAGE/lib/systemd/system/$u.service"
 done
-# The license re-check timer (no ExecStart to rewrite).
-cp "$ROOT/build/linux/ufw-license-check.timer" "$STAGE/lib/systemd/system/ufw-license-check.timer"
-chmod 0644 "$STAGE/lib/systemd/system/ufw-license-check.timer"
+# The timers (no ExecStart to rewrite).
+for t in ufw-license-check ufw-cloudflare; do
+    install -m 0644 "$ROOT/build/linux/$t.timer" "$STAGE/lib/systemd/system/$t.timer"
+done
 
 # Kernel module source for DKMS, for identity-aware and DPI enforcement. Only the
 # source: it is C code in the kernel that reads untrusted packets, no policy for
@@ -330,6 +333,8 @@ anywhere, no other port):
     Rules that only this server needs (SSH on another port, deploys that fetch
     from git over SSH) go in /etc/unified-firewall/local-rules.yaml. An upgrade
     never changes that file.
+    Cloudflare's address ranges change now and then. To have them fetched and
+    checked every day:  sudo systemctl enable --now ufw-cloudflare.timer
     For anything else start from a file in /etc/unified-firewall/policies.
     default_deny lets nothing in, SSH included, until you add your own rules.
 
@@ -484,7 +489,9 @@ set -e
 # During an upgrade everything keeps running, the rules above all.
 [ "$1" != "upgrade" ] || exit 0
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl disable --now ufw-license-check.timer >/dev/null 2>&1 || true
+    for t in ufw-license-check ufw-cloudflare; do
+        systemctl disable --now "$t.timer" >/dev/null 2>&1 || true
+    done
     for s in ufw-nft ufw-waf ufw-daemon firewall-policy; do
         systemctl disable --now "$s.service" >/dev/null 2>&1 || true
     done

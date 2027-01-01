@@ -33,7 +33,9 @@
 //! Everything lives in one table, `inet ufw`, so `revert` removes exactly what
 //! this tool added and touches no other firewall rules on the host.
 
+mod cloudflare;
 mod dashboard;
+mod drift;
 mod host_report;
 mod knock;
 mod learn;
@@ -41,6 +43,7 @@ mod license;
 mod outgoing;
 mod ssh_guard;
 mod state;
+mod web;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -50,8 +53,10 @@ use ufw_policy_lang::compiler::linux::{
     nft_losses, nft_ruleset, LossEffect, NftLoss, NftMode, DEFAULT_RULE,
 };
 use ufw_policy_lang::error::codes;
-use ufw_policy_lang::{compile_file, CompileOptions, LocalRules};
-use ufw_shared::policy_types::{CompiledPolicy, Decision};
+use ufw_policy_lang::{compile_with_loader, CompileOptions, FsLoader, LocalRules, SourceLoader};
+use ufw_shared::cloudflare::NAME as CLOUDFLARE;
+use ufw_shared::json::{self, Json, JsonWriter};
+use ufw_shared::policy_types::{Cidr, CompiledPolicy, Decision};
 use ufw_shared::Platform;
 
 use state::State;
@@ -80,6 +85,7 @@ fn main() -> ExitCode {
         Some("dashboard") => cmd_dashboard(rest),
         Some("knock") => cmd_knock(rest),
         Some("learn") => learn::cmd_learn(rest),
+        Some("cloudflare") => cloudflare::cmd_cloudflare(rest),
         Some("license") => license::cmd_license(rest),
         Some("-h") | Some("--help") | None => {
             print_usage();
@@ -133,6 +139,10 @@ USAGE:
     ufw-nft learn  start|show|propose|stop
                                           Note which user connects where, and propose outbound rules
                                           per user from it. Blocks nothing and loads no rule.
+    ufw-nft cloudflare status             Show the list of Cloudflare's addresses, its date, and who uses it
+    ufw-nft cloudflare update             Get the current list, check it, and put it into force in the
+                                          loaded rules, the WAF and the never-block list. Any doubt
+                                          keeps the last good one ({timer} runs this).
     ufw-nft license activate <KEY>        Activate this machine (node-locked, one key one machine)
     ufw-nft license status [--refresh]    Show the license state (and re-check online with --refresh)
     ufw-nft license check                 Re-validate online. A lapsed key blocks changes; loaded
@@ -154,7 +164,8 @@ A bare policy name is looked up under {POLICY_DIR} —
 
 Rules of this one host (its SSH port, where its deploys fetch from) belong in
 {LOCAL_RULES}. They are added to every policy
-loaded here, and no upgrade changes that file."
+loaded here, and no upgrade changes that file.",
+        timer = cloudflare::TIMER
     );
 }
 
@@ -918,6 +929,96 @@ pub struct CompiledRuleset {
     /// What the operator should know about that file, such as a group that this
     /// policy has no use for.
     pub own_notes: Vec<String>,
+    /// What it was made from, if the list of Cloudflare's addresses is part of it
+    /// and it has to be made again when that changes.
+    pub sources: Option<Sources>,
+}
+
+/// Everything a ruleset is compiled from, as text. The files it came from may be
+/// edited later, and an edit is not in force until somebody applies it.
+#[derive(Clone)]
+pub struct Sources {
+    /// Decides the rules' ids.
+    name: String,
+    text: String,
+    includes: Vec<(String, String)>,
+    local: Option<String>,
+    /// What `cloudflare-ips` stood for.
+    cloudflare: Vec<Cidr>,
+}
+
+impl Sources {
+    fn uses_cloudflare(&self) -> bool {
+        let texts = [Some(&self.text), self.local.as_ref()];
+        let texts = texts.into_iter().flatten();
+        texts
+            .chain(self.includes.iter().map(|(_, t)| t))
+            .any(|t| t.contains(CLOUDFLARE))
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut w = JsonWriter::with_capacity(8192);
+        w.begin_object();
+        w.str_field("name", &self.name);
+        w.str_field("text", &self.text);
+        w.opt_str_field("local", self.local.as_deref());
+        w.begin_object_field("includes");
+        for (target, text) in &self.includes {
+            w.str_field(target, text);
+        }
+        w.end_object();
+        let ranges: Vec<String> = self.cloudflare.iter().map(Cidr::to_string).collect();
+        w.str_field("cloudflare", &ranges.join(" "));
+        w.end_object();
+        w.finish()
+    }
+
+    pub fn from_json(text: &str) -> Option<Sources> {
+        let v = json::parse(text).ok()?;
+        let s = |k: &str| v.get(k).and_then(Json::as_str).map(String::from);
+        let Some(Json::Object(pairs)) = v.get("includes") else {
+            return None;
+        };
+        let pairs = pairs.iter();
+        Some(Sources {
+            name: s("name")?,
+            text: s("text")?,
+            local: s("local"),
+            cloudflare: s("cloudflare")?
+                .split(' ')
+                .map(Cidr::parse)
+                .collect::<Option<_>>()?,
+            includes: pairs
+                .map(|(k, t)| Some((k.clone(), t.as_str()?.to_string())))
+                .collect::<Option<_>>()?,
+        })
+    }
+}
+
+impl SourceLoader for Sources {
+    fn load(&self, target: &str) -> Result<String, String> {
+        let mut all = self.includes.iter();
+        all.find(|(t, _)| t == target)
+            .map(|(_, text)| text.clone())
+            .ok_or(format!("`{target}` was not part of it"))
+    }
+}
+
+/// Loads includes from disk and remembers them.
+struct Remembering {
+    disk: FsLoader,
+    seen: std::cell::RefCell<Vec<(String, String)>>,
+}
+
+impl SourceLoader for Remembering {
+    fn load(&self, target: &str) -> Result<String, String> {
+        let text = self.disk.load(target)?;
+        let mut seen = self.seen.borrow_mut();
+        if !seen.iter().any(|(t, _)| t == target) {
+            seen.push((target.to_string(), text.clone()));
+        }
+        Ok(text)
+    }
 }
 
 /// Compile `path`, and the operator's own rules with it, to an nftables ruleset
@@ -943,8 +1044,47 @@ fn compile_with(
     mode: NftMode,
     local: Option<LocalRules>,
 ) -> Result<CompiledRuleset, String> {
-    let mut descriptions = rule_descriptions(&std::fs::read_to_string(path).unwrap_or_default());
+    let at = |e: String| format!("{}: {e}", path.display());
+    let mut sources = Sources {
+        name: path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("policy")
+            .to_string(),
+        text: std::fs::read_to_string(path).map_err(|e| at(e.to_string()))?,
+        includes: Vec::new(),
+        local: local.map(|l| l.text),
+        cloudflare: cloudflare::current().ranges,
+    };
+    let disk = Remembering {
+        disk: FsLoader {
+            base: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+        },
+        seen: Default::default(),
+    };
+    let mut done = compile(&sources, &disk, mode)
+        .map_err(|e| format!("{e}{} failed to compile", path.display()))?;
+    sources.includes = disk.seen.into_inner();
+    done.sources = sources.uses_cloudflare().then_some(sources);
+    Ok(done)
+}
+
+/// Compile what was applied before once more.
+fn compile_sources(s: &Sources, mode: NftMode) -> Result<CompiledRuleset, String> {
+    compile(s, s, mode).map_err(|e| format!("{e}the applied policy failed to compile"))
+}
+
+fn compile(
+    sources: &Sources,
+    loader: &dyn SourceLoader,
+    mode: NftMode,
+) -> Result<CompiledRuleset, String> {
+    let mut descriptions = rule_descriptions(&sources.text);
     let mut own = 0;
+    let local = sources.local.clone().map(|text| LocalRules {
+        name: LOCAL_RULES.into(),
+        text,
+    });
     if let Some(l) = &local {
         descriptions.extend(rule_descriptions(&l.text));
         let (tokens, _) = ufw_policy_lang::lexer::tokenize(&l.text);
@@ -958,6 +1098,7 @@ fn compile_with(
     let opts = CompileOptions {
         local,
         user_id: Some(outgoing::user_id),
+        cloudflare: Some(sources.cloudflare.clone()),
         platforms: vec![Platform::Linux],
         // The equivalence verifier compares three backends; enforcing on one
         // host does not need it, and skipping it keeps `apply` snappy.
@@ -965,16 +1106,13 @@ fn compile_with(
         ..Default::default()
     };
 
-    let comp = compile_file(path, &opts).map_err(|e| format!("{}: {e}", path.display()))?;
+    let comp = compile_with_loader(&sources.name, &sources.text, &opts, loader);
     let policy = match &comp.policy {
         Some(p) => p,
         None => {
             let rendered = comp.render();
             let sep = if rendered.is_empty() { "" } else { "\n" };
-            return Err(format!(
-                "{rendered}{sep}{} failed to compile",
-                path.display()
-            ));
+            return Err(format!("{rendered}{sep}"));
         }
     };
     let policy_name = policy.name.clone();
@@ -1005,6 +1143,7 @@ fn compile_with(
             .filter(|d| d.code == codes::UNUSED_DEFINITION && d.message.contains(LOCAL_RULES))
             .map(|d| d.message.clone())
             .collect(),
+        sources: None,
     })
 }
 

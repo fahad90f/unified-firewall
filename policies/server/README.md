@@ -68,6 +68,34 @@ the other ICMP messages the policy accepts those a server needs, listed by name 
 the policy; `cli/tests/server_policy_netns.rs` sends all 256 types of both
 protocols and compares what arrives.
 
+### Cloudflare's ranges
+
+`web_server_behind_proxy.yaml`, the WAF (`trusted_proxies`) and the console's
+never-block list all say `cloudflare-ips`. That is one list: the one this version
+was built with, or a newer one in `/var/lib/unified-firewall/cloudflare-ips.conf`.
+
+```sh
+sudo firewall cloudflare status     # the list, its date, and who uses it
+sudo firewall cloudflare update     # fetch the current one and put it into force
+sudo systemctl enable --now ufw-cloudflare.timer    # the same every day; off until then
+```
+
+`update` gets the list from Cloudflare's API over HTTPS. It exchanges the ranges in
+the rules that are loaded, in one step, and changes nothing else in them: not what
+you are editing in a policy file at that moment, and not rules that somebody else
+has changed. Open connections stay. The list that is in use stays if the answer is
+incomplete, empty for IPv4 or IPv6, has a private range or one wider than a /12
+(IPv6: /28), or if the certificate is not valid. It also stays if a quarter of the
+addresses are gone or there are half as many again; if that is what Cloudflare really did,
+`update --accept-change` takes it. `cli/tests/cloudflare_list_netns.rs` has a case
+for each of these. A failed update shows in `systemctl --failed`.
+
+A list of your own in one of the three places stays as it is, and `status` names
+the place. A rule for Cloudflare's addresses proves that a request came through
+Cloudflare, not that it came through *your* site's settings there: anybody can have
+an account. Cloudflare's "authenticated origin pulls" with a certificate of your
+own close that gap.
+
 ### Each application only what it needs
 
 The policy lets every program on the server connect to any address on port 443. If

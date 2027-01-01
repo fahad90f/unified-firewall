@@ -14,6 +14,7 @@ use ufw_shared::policy_types::{
     Action, Cidr, CompiledPolicy, Decision, Direction, FlowContext, PortMatch, Protocol, RatePer,
 };
 
+use crate::cloudflare;
 use crate::dashboard::services;
 use crate::outgoing::{self, GitRemote};
 use crate::ssh_guard::route_towards;
@@ -104,6 +105,13 @@ pub fn report(new: &CompiledRuleset, git: Option<&BTreeSet<GitRemote>>) -> Strin
     ));
     out.push_str(&advice);
     out.push_str(&stopped_on_the_way_out(&after, &outside, git));
+    if new.sources.is_some() {
+        out.push_str(&format!(
+            "\n  Cloudflare's addresses: the list is as of {}. {}\n",
+            cloudflare::current().as_of,
+            cloudflare::update_hint()
+        ));
+    }
     out.push_str(&other_firewalls(ufw.as_ref()));
     out
 }

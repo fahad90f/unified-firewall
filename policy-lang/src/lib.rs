@@ -58,11 +58,12 @@ pub mod semantic;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use ufw_shared::policy_types::CompiledPolicy;
+use ufw_shared::cloudflare;
+use ufw_shared::policy_types::{Cidr, CompiledPolicy};
 use ufw_shared::Platform;
 
 use crate::compiler::{Artifact, EquivalenceReport, Scenario};
-use crate::error::{codes, Diagnostic, Diagnostics, SourceFile, Span};
+use crate::error::{codes, Diagnostic, Diagnostics, SourceFile, Span, Spanned};
 use crate::optimizer::{OptimizationReport, OptimizerOptions};
 
 /// Knobs for one compilation.
@@ -83,6 +84,9 @@ pub struct CompileOptions {
     /// keeps names as they are, for a policy that is not compiled on the host it
     /// is for.
     pub user_id: Option<fn(&str) -> Option<u32>>,
+    /// What the address group [`cloudflare::NAME`] means, unless the policy defines
+    /// one of that name itself. `None`: the list this version was built with.
+    pub cloudflare: Option<Vec<Cidr>>,
 }
 
 /// What an operator adds to a shipped policy for one host, kept in a file of its
@@ -107,6 +111,7 @@ impl Default for CompileOptions {
             deny_warnings: false,
             local: None,
             user_id: None,
+            cloudflare: None,
         }
     }
 }
@@ -246,6 +251,7 @@ pub fn compile_with_loader(
     if let Some(local) = &opts.local {
         merge_local(&mut doc, local, &mut diagnostics);
     }
+    define_cloudflare(&mut doc, opts.cloudflare.as_deref());
 
     // A document the parser could not make sense of cannot be analyzed: the
     // analyzer would report cascading nonsense on top of the real errors.
@@ -467,6 +473,30 @@ fn merge_local(doc: &mut ast::PolicyDocument, local: &LocalRules, diagnostics: &
     doc.included_definitions = shared;
 }
 
+/// Add the address group [`cloudflare::NAME`], which every policy can use without
+/// writing down the ranges.
+fn define_cloudflare(doc: &mut ast::PolicyDocument, ranges: Option<&[Cidr]>) {
+    let name = |n: &str| Spanned::new(n.to_string(), Span::default());
+    if (doc.address_groups.iter()).any(|g| g.name.value == cloudflare::NAME) {
+        return;
+    }
+    let shipped;
+    let ranges = match ranges {
+        Some(r) => r,
+        None => {
+            shipped = cloudflare::List::shipped().ranges;
+            &shipped
+        }
+    };
+    doc.address_groups.push(ast::AddressGroup {
+        span: Span::default(),
+        name: name(cloudflare::NAME),
+        entries: ranges.iter().map(|r| name(&r.to_string())).collect(),
+    });
+    // Not a mistake if the policy has no use for it.
+    doc.included_definitions.insert(cloudflare::NAME.into());
+}
+
 /// Merge an included document into the including one.
 ///
 /// Definitions are additive; a name defined in both places is a duplicate and
@@ -562,6 +592,27 @@ rules:
     destination:
       ports: [23]
 "#;
+
+    #[test]
+    fn cloudflares_list_is_built_in_and_a_policy_can_replace_it() {
+        let text = GOOD.replace("[dns]", "[cloudflare-ips]");
+        let sources = |text: &str, list: Option<Vec<Cidr>>| {
+            let opts = CompileOptions {
+                cloudflare: list,
+                ..CompileOptions::default()
+            };
+            let policy = compile_str("t", text, &opts).policy.unwrap();
+            let rule = policy.rules.iter().find(|r| r.name == "allow-dns");
+            rule.unwrap().dest.cidrs.clone()
+        };
+        let shipped = cloudflare::List::shipped().ranges;
+        assert_eq!(sources(&text, None).len(), shipped.len());
+        let newer = vec![Cidr::parse("185.193.0.0/20").unwrap()];
+        assert_eq!(sources(&text, Some(newer.clone())), newer);
+        let own = text.replace("  dns:", "  cloudflare-ips: [9.9.9.9/32]\n  dns:");
+        let nine = vec![Cidr::parse("9.9.9.9/32").unwrap()];
+        assert_eq!(sources(&own, Some(newer)), nine);
+    }
 
     #[test]
     fn end_to_end_compilation_succeeds() {

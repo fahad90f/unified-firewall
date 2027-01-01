@@ -63,7 +63,7 @@ STATE_DIR="/var/lib/unified-firewall"
 LOG_DIR="/var/log/unified-firewall"
 RUN_DIR="/run/unified-firewall"
 KSRC="/usr/src/unified-firewall-$VERSION"
-SERVICES="ufw-license-check.timer ufw-license-check.service ufw-nft.service ufw-waf.service ufw-daemon.service firewall-policy.service"
+SERVICES="ufw-cloudflare.timer ufw-cloudflare.service ufw-license-check.timer ufw-license-check.service ufw-nft.service ufw-waf.service ufw-daemon.service firewall-policy.service"
 PROGRAMS="firewall ufw-nft ufwctl ufw-daemon ufw-waf"
 
 have_systemd() { [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; }
@@ -101,7 +101,8 @@ if [ "${1:-}" = "--uninstall" ]; then
         done
     fi
     rm -f "$STATE_DIR/ufw-nft-state.json" "$STATE_DIR/ufw-nft.lock" \
-          "$STATE_DIR/ufw-daemon-status.json" "$STATE_DIR/ufw-waf-status.json"
+          "$STATE_DIR/ufw-daemon-status.json" "$STATE_DIR/ufw-waf-status.json" \
+          "$STATE_DIR/cloudflare-ips.conf"
     # The kernel module of any version, unless a .deb owns it.
     for src in /usr/src/unified-firewall-*; do
         [ -d "$src" ] || continue
@@ -332,6 +333,9 @@ if have_systemd; then
     # is only armed below when $LICENSE_CONF exists).
     install -m 0644 "$HERE/build/linux/ufw-license-check.service" "$UNIT_DIR/ufw-license-check.service"
     install -m 0644 "$HERE/build/linux/ufw-license-check.timer"   "$UNIT_DIR/ufw-license-check.timer"
+    # Keeps the list of Cloudflare's addresses current. Off until you want it.
+    install -m 0644 "$HERE/build/linux/ufw-cloudflare.service" "$UNIT_DIR/ufw-cloudflare.service"
+    install -m 0644 "$HERE/build/linux/ufw-cloudflare.timer"   "$UNIT_DIR/ufw-cloudflare.timer"
     systemctl daemon-reload || true
     # Order matters: load the ruleset first (records state for the dashboard and
     # for future boots), then the observers, then the console. `enable --now`

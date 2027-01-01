@@ -15,6 +15,8 @@
 #                                   loads nothing
 #   firewall learn start|propose    note which user connects where, and propose
 #                                   outbound rules from it; blocks nothing
+#   firewall cloudflare status      the list of Cloudflare's addresses and who uses
+#                                   it; `update` fetches and checks the current one
 #   firewall license activate KEY   activate this machine (node-locked, monthly)
 #   firewall license status         show license state (--refresh to re-check)
 #

@@ -101,8 +101,9 @@ reload Caddy before you stop the WAF.
 
 **The visitor's address.** `CF-Connecting-IP` and `X-Forwarded-For` can be written
 by anybody, so they are believed only when they come from an address in
-`trusted_proxies`. The shipped list has loopback, for Caddy, and Cloudflare's
-ranges. From anybody else these headers are removed before your application sees
+`trusted_proxies`. The shipped list has loopback, for Caddy, and `cloudflare-ips`,
+which stands for Cloudflare's ranges. When `firewall cloudflare update` has fetched
+new ones, the WAF uses them within seconds, without a restart. From anybody else these headers are removed before your application sees
 them. Your application gets `X-Forwarded-For` with one more entry than before,
 `127.0.0.1`; in Express, `app.set("trust proxy", ["loopback", …Cloudflare's
 ranges])` handles that, and a fixed number of hops has to be one higher.

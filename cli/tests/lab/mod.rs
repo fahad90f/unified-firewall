@@ -146,6 +146,10 @@ fn run(script: &str, v6: bool) -> Option<Seen> {
             "UFWD",
             option_env!("CARGO_BIN_EXE_ufwd").unwrap_or_default(),
         )
+        .env(
+            "WAF",
+            option_env!("CARGO_BIN_EXE_ufw-waf").unwrap_or_default(),
+        )
         .env("POLICIES", repo().join("policies"))
         .env_remove("SSH_CONNECTION")
         .output()

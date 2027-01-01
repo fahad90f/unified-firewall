@@ -59,6 +59,10 @@ reboot
 step after_reboot
 reboot
 step policy_after_reboot
+reboot
+step cloudflare
+reboot
+step after_update
 step reinstall
 step uninstall
 step deb

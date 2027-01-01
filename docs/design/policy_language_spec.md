@@ -23,6 +23,11 @@ network_profile: {...}
 rules: [...]              # the only section that decides anything
 ```
 
+The address group `cloudflare-ips` is always there, without being defined: it is the
+list of Cloudflare's ranges that this version was built with, or the newer one that
+`ufw-nft cloudflare update` has fetched. A group of that name in the policy replaces
+it. It is the only one of its kind.
+
 ## The evaluation model
 
 **This is the part to read twice.** Rules are evaluated in *stage* order:

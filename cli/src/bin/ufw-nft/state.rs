@@ -49,6 +49,9 @@ pub struct State {
     pub descriptions: Vec<(String, String)>,
     /// The compiler's JSON model of the policy.
     pub policy_json: String,
+    /// What it was compiled from (see [`crate::Sources`]). Empty: it does not use
+    /// Cloudflare's list, or was applied by a version that did not keep this.
+    pub sources: String,
 }
 
 impl State {
@@ -66,6 +69,10 @@ impl State {
             ruleset: compiled.nft.clone(),
             descriptions: compiled.descriptions.clone(),
             policy_json: compiled.policy_json.clone(),
+            sources: compiled
+                .sources
+                .as_ref()
+                .map_or(String::new(), |s| s.to_json()),
             ..Default::default()
         }
     }
@@ -103,6 +110,7 @@ impl State {
         // Kept as text: this file is read back here and by people, and the model
         // is only ever passed through.
         w.str_field("policy", &self.policy_json);
+        w.str_field("sources", &self.sources);
         w.end_object();
         w.finish()
     }
@@ -159,6 +167,7 @@ fn parse(text: &str) -> Option<State> {
         previous_state: s("previous_state"),
         descriptions,
         policy_json: s("policy"),
+        sources: s("sources"),
     })
 }
 

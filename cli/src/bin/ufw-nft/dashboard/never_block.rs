@@ -8,6 +8,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use ufw_shared::cloudflare::{List, NAME, UPDATED};
 use ufw_shared::policy_types::Cidr;
 
 const CONFIG: &str = "/etc/unified-firewall/never-block.conf";
@@ -33,26 +34,23 @@ pub fn reason(ip: IpAddr) -> Option<String> {
 
 /// The configured ranges, and the lines that could not be understood.
 pub fn configured() -> (Vec<Cidr>, Vec<String>) {
-    match std::fs::read_to_string(CONFIG) {
-        Ok(text) => parse(&text),
-        Err(_) => parse(SHIPPED),
-    }
+    let text = std::fs::read_to_string(CONFIG);
+    let (list, _) = List::current(std::fs::read_to_string(UPDATED).ok().as_deref());
+    parse(text.as_deref().unwrap_or(SHIPPED), &list)
 }
 
-fn parse(text: &str) -> (Vec<Cidr>, Vec<String>) {
-    let mut bad = Vec::new();
-    let good = text
-        .lines()
-        .map(|l| l.split('#').next().unwrap_or("").trim())
-        .filter(|l| !l.is_empty())
-        .filter_map(|l| {
-            let c = Cidr::parse(l);
-            if c.is_none() {
-                bad.push(l.to_string());
-            }
-            c
-        })
-        .collect();
+fn parse(text: &str, cloudflare: &List) -> (Vec<Cidr>, Vec<String>) {
+    let (mut good, mut bad) = (Vec::new(), Vec::new());
+    for l in text.lines() {
+        match l.split('#').next().unwrap_or("").trim() {
+            "" => {}
+            NAME => good.extend(&cloudflare.ranges),
+            l => match Cidr::parse(l) {
+                Some(c) => good.push(c),
+                None => bad.push(l.to_string()),
+            },
+        }
+    }
     (good, bad)
 }
 
@@ -92,13 +90,13 @@ mod tests {
 
     #[test]
     fn the_shipped_list_matches_the_shipped_policy() {
-        let (ranges, bad) = parse(SHIPPED);
+        let (ranges, bad) = parse(SHIPPED, &List::shipped());
         assert_eq!(bad, Vec::<String>::new());
         let policy = include_str!("../../../../../policies/server/web_server_behind_proxy.yaml");
-        let in_policy: Vec<Cidr> = policy
-            .lines()
-            .filter_map(|l| Cidr::parse(l.trim().strip_prefix("- ")?))
-            .filter(|c| ranges.iter().any(|r| r.is_v4() == c.is_v4()))
+        let policy = ufw_policy_lang::compile_str("p", policy, &Default::default()).policy;
+        let in_policy: Vec<Cidr> = (policy.unwrap().rules.iter())
+            .filter(|r| r.name == "allow-web-from-proxy")
+            .flat_map(|r| r.source.cidrs.clone())
             .collect();
         for r in &ranges {
             assert!(in_policy.contains(r), "{r} is not in the policy");
@@ -108,7 +106,10 @@ mod tests {
 
     #[test]
     fn comments_are_skipped_and_typos_are_reported() {
-        let (good, bad) = parse("# x\n10.0.0.0/8 # office\n\n2001:db8::7\n300.1.1.1\n");
+        let (good, bad) = parse(
+            "# x\n10.0.0.0/8 # office\n\n2001:db8::7\n300.1.1.1\n",
+            &List::shipped(),
+        );
         assert_eq!(good.len(), 2);
         assert_eq!(bad, ["300.1.1.1"]);
     }

@@ -15,7 +15,7 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ufw_shared::policy_types::Cidr;
@@ -47,6 +47,7 @@ pub struct Config {
     pub backend: Vec<SocketAddr>,
     /// Refuse what the signatures match. Otherwise only report it.
     pub block: bool,
+    /// What it starts with; see [`Proxy::trust`].
     pub trusted_proxies: Vec<Cidr>,
     pub exceptions: Vec<Exception>,
     pub inspect_bytes: usize,
@@ -125,6 +126,7 @@ pub struct Counters {
 
 pub struct Proxy {
     config: Config,
+    trusted: RwLock<Arc<Vec<Cidr>>>,
     engine: WafEngine,
     pub counters: Counters,
     limits: Limits,
@@ -154,6 +156,7 @@ impl Proxy {
     pub fn new(config: Config, engine: WafEngine) -> Self {
         Proxy {
             limits: Limits::new(config.limits.clone(), config.block),
+            trusted: RwLock::new(Arc::new(config.trusted_proxies.clone())),
             told_nameless: AtomicBool::new(false),
             config,
             engine,
@@ -161,6 +164,17 @@ impl Proxy {
             open: AtomicUsize::new(0),
             log: Mutex::new(LogBudget::new()),
         }
+    }
+
+    /// Exchange the list of trusted proxies, without a restart and without touching
+    /// a connection.
+    pub fn trust(&self, proxies: Vec<Cidr>) {
+        *self.trusted.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(proxies);
+    }
+
+    fn trusted(&self) -> Arc<Vec<Cidr>> {
+        let now = self.trusted.read();
+        now.unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Reserve room for one more connection.
@@ -550,7 +564,8 @@ impl Proxy {
     /// a trusted proxy itself is the visitor. What stands before that in the
     /// list was written by the visitor and proves nothing.
     fn visitor(&self, peer: IpAddr, headers: &[Header]) -> Visitor {
-        let trusted = |ip: &IpAddr| self.config.trusted_proxies.iter().any(|c| c.contains(*ip));
+        let proxies = self.trusted();
+        let trusted = |ip: &IpAddr| proxies.iter().any(|c| c.contains(*ip));
         // A request from this machine names nobody, even if nothing is trusted.
         let known = |ip: IpAddr| Visitor {
             ip,
@@ -589,7 +604,7 @@ impl Proxy {
         peer: IpAddr,
         visitor: IpAddr,
     ) -> Vec<u8> {
-        let trusted = self.config.trusted_proxies.iter().any(|c| c.contains(peer));
+        let trusted = self.trusted().iter().any(|c| c.contains(peer));
         let mut out = Vec::with_capacity(1024);
         out.extend_from_slice(request.method.as_bytes());
         out.push(b' ');
