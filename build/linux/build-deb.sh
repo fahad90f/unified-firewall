@@ -300,6 +300,14 @@ CHANGELOG_DATE="$(date -uR -d "$RELEASE_DATE" 2>/dev/null || echo 'Sat, 22 Aug 2
 cat > "$STAGE/usr/share/doc/unified-firewall/changelog.Debian" <<CHG
 unified-firewall ($VERSION) unstable; urgency=medium
 
+  * Alerts are sent while somebody is logged in over SSH. Until now none was,
+    because the look that runs every minute waited for that login to end.
+  * Blocking an address in the console no longer hangs during such a login.
+
+ -- Unified Firewall <support@unifiedfirewall.dev>  $CHANGELOG_DATE
+
+unified-firewall (0.2.0) unstable; urgency=medium
+
   * For a server behind a proxy such as Cloudflare. What changed, and what each
     test proves, is in the commits since 0.1.2.
   * Your policies, settings and local-rules.yaml are kept. A shipped policy that

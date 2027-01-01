@@ -6,7 +6,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -q \
  && apt-get install -qy --no-install-recommends \
       systemd systemd-sysv dbus nftables curl iproute2 \
-      ufw iptables fail2ban openssh-server python3-minimal openssl \
+      ufw iptables fail2ban openssh-server libpam-systemd python3-minimal openssl \
  && rm -rf /var/lib/apt/lists/* \
  # Left to the host, or pointless in a container.
  && systemctl mask systemd-udevd systemd-modules-load systemd-sysctl \

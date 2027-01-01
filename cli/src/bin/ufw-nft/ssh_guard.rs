@@ -19,7 +19,9 @@
 //! would stop every policy that does its job, and be offered an allow rule.
 
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 
 use ufw_policy_lang::compiler::linux::{NftMode, NftModel};
 use ufw_shared::policy_types::{CompiledPolicy, Decision, Direction, FlowContext, Protocol};
@@ -107,17 +109,29 @@ fn parent_of(pid: u32) -> Option<u32> {
 /// for every login, with the address in it.
 pub fn clients() -> BTreeSet<IpAddr> {
     let mut out: BTreeSet<IpAddr> = sessions().into_iter().map(|s| s.client).collect();
-    let files = std::fs::read_dir("/run/systemd/sessions");
-    for f in files.into_iter().flatten().flatten() {
-        let text = std::fs::read_to_string(f.path()).unwrap_or_default();
-        out.extend(
-            text.lines()
-                .filter_map(|l| l.strip_prefix("REMOTE_HOST="))
-                .filter_map(|h| h.trim_matches('"').split('%').next()?.parse().ok())
-                .map(unmap),
-        );
-    }
+    out.extend(from_session_files(Path::new("/run/systemd/sessions")));
     out
+}
+
+/// Only ordinary files, and only the start of each. Next to the file of a login is
+/// a pipe, `<id>.ref`, which sshd holds open until the login ends. Reading that one
+/// waits as long: the alerts were silent for as long as anybody was logged in.
+fn from_session_files(dir: &Path) -> BTreeSet<IpAddr> {
+    const MOST: u64 = 64 * 1024;
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    files
+        // `file_type` does not follow links.
+        .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|f| {
+            let mut text = Vec::new();
+            let file = std::fs::File::open(f.path()).ok()?;
+            file.take(MOST).read_to_end(&mut text).ok()?;
+            let text = String::from_utf8_lossy(&text);
+            let host = text.lines().find_map(|l| l.strip_prefix("REMOTE_HOST="))?;
+            host.trim_matches('"').split('%').next()?.parse().ok()
+        })
+        .map(unmap)
+        .collect()
 }
 
 /// Whether a process title says that sshd has authenticated someone. It reads
@@ -395,6 +409,37 @@ mod tests {
         assert_eq!(v6.client, "fe80::1".parse::<IpAddr>().unwrap());
         assert!(parse_ssh_connection("").is_none());
         assert!(parse_ssh_connection("not an address 22").is_none());
+    }
+
+    /// As on a server while two people are logged in: a file and a pipe for each, and
+    /// the writing end of the pipes stays open until they leave.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_login_that_is_still_open_does_not_stop_the_search() {
+        let dir = std::env::temp_dir().join(format!("ufw-sessions-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut held = Vec::new();
+        for (id, host) in [("7", "198.51.100.7"), ("c1", "fe80::1%eth0")] {
+            let text = format!("UID=0\nREMOTE=1\nREMOTE_HOST={host}\nTYPE=tty\n");
+            std::fs::write(dir.join(id), text).unwrap();
+            let pipe = dir.join(format!("{id}.ref"));
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+            assert!(made.unwrap().success());
+            // For both directions, or opening it would already wait for a reader.
+            let both = std::fs::File::options().read(true).write(true).open(pipe);
+            held.push(both.unwrap());
+        }
+        std::os::unix::fs::symlink(dir.join("7.ref"), dir.join("link")).unwrap();
+
+        let (found, answer) = std::sync::mpsc::channel();
+        let sessions = dir.clone();
+        std::thread::spawn(move || found.send(from_session_files(&sessions)));
+        let got = answer.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let both = BTreeSet::from([ip("198.51.100.7"), ip("fe80::1")]);
+        assert_eq!(got.expect("it waits for the pipe"), both);
     }
 
     // Captured layout: a listener on :22, a login held by inode 777, an outbound

@@ -205,7 +205,7 @@ P
     systemctl enable --now ufw-alerts.timer 2>/dev/null
     for _ in $(seq 30); do [ -s /src/got ] && break; sleep 1; done
     n() { wc -l < /src/got; }
-    look() { systemctl start ufw-alerts; }
+    look() { timeout 20 systemctl start ufw-alerts || bad "a look ends with $?"; }
     is "messages after the timer's first run" "$(n)" 1
     check "it watches the named service" grep -q 'Services: .*demo' /src/got
     look; look; is "messages when nothing happens" "$(n)" 1
@@ -222,13 +222,28 @@ P
     check "it names the address" grep -q "root.* from $VISITOR" /src/got
     check_not "a line from anybody is not believed" grep -q 203.0.113.99 /src/got
 
+    # Somebody stays logged in. systemd then holds a pipe open next to the file of
+    # the login, and a look that reads it does not end before they leave.
+    ip -n internet addr add 8.8.8.9/32 dev net0
+    setsid ip netns exec internet ssh -n -i /src/me -b 8.8.8.9 -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR root@$SERVER 'sleep 120' >/dev/null 2>&1 &
+    for _ in $(seq 20); do grep -qs '^REMOTE_HOST=8.8.8.9' /run/systemd/sessions/* -D skip && break; sleep 0.5; done
+    check "somebody is logged in, and systemd has a pipe for it" sh -c 'find /run/systemd/sessions -type p | grep -q .'
+    look; is "messages while somebody is logged in" "$(n)" 3
+    check "it names their address" sh -c 'tail -1 /src/got | grep -q "root.* from 8.8.8.9"'
+    look; is "messages while they stay" "$(n)" 3
+    curl -s -m 10 -X POST -H "Authorization: Bearer $(cat /etc/unified-firewall/console-token)" \
+        '127.0.0.1:8787/api/contain?ip=8.8.8.9' >"$REPORT"
+    says "someone is logged in over SSH from it"
+    pkill -f 'sleep 120'
+
     systemctl kill -s KILL demo; nft delete table inet ufw; sleep 1
-    look; is "messages after a service died and the rules went" "$(n)" 3
+    look; is "messages after a service died and the rules went" "$(n)" 4
     check "it names the service" sh -c 'tail -1 /src/got | grep -q "demo. has failed"'
     check "and the rules" sh -c 'tail -1 /src/got | grep -q "rules have been removed"'
     check_not "nothing was put back" nft list table inet ufw
     systemctl restart firewall-policy; systemctl reset-failed demo; systemctl start demo
-    look; is "messages when all is well again" "$(n)" 4
+    look; is "messages when all is well again" "$(n)" 5
     sed -i 's/^restore_rules = .*/restore_rules = yes/' /etc/unified-firewall/alerts.conf
     nft delete table inet ufw; look
     check "asked to, it puts the rules back" nft list table inet ufw
@@ -298,6 +313,8 @@ step_audit() {
     systemctl stop my-site; rm /etc/systemd/system/my-site.service /etc/ssh/sshd_config.d/60-mine.conf /etc/ssh/sshd_config.d/000-*
     systemctl daemon-reload; systemctl restart ssh; dpkg -P demo-lib >/dev/null 2>&1
     rm /etc/apt/sources.list.d/test.list; mv /src/apt/* /etc/apt/sources.list.d/
+    # A login starts a systemd of the user's own, which stays for some seconds.
+    systemctl stop "user@$(id -u deploy).service"
     userdel -r deploy 2>/dev/null; userdel site
     for f in passwd group shadow gshadow; do cat /src/$f > /etc/$f; done
     for f in $(ls -A /root | grep -vxF -f /src/root_before); do rm -r "/root/$f"; done

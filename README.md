@@ -6,7 +6,7 @@
   <a href="https://github.com/fahad90fa/Firewall/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/fahad90fa/Firewall/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-38bdf8?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux%20%C2%B7%20macOS-cbd5e1?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-1343%20passing-34d399?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-1344%20passing-34d399?style=flat-square">
   <img alt="Runtime dependencies" src="https://img.shields.io/badge/runtime%20deps-0-38bdf8?style=flat-square">
   <img alt="Language" src="https://img.shields.io/badge/Rust-stable-dea584?style=flat-square">
 </p>
@@ -373,7 +373,7 @@ port configured as encrypted.
 
 ## Status
 
-Every layer above the kernel boundary is implemented and tested: **1343 tests**
+Every layer above the kernel boundary is implemented and tested: **1344 tests**
 covering the compiler, the daemon, the CLI, the wire protocol and end-to-end
 scenarios, plus ABI checks that compile the generated C against the kernel's own
 headers, a differential fuzzer, and a deterministic 1000-host rollout simulation.
