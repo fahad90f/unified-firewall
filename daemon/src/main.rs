@@ -46,7 +46,7 @@ use ufw_daemon::logging::{Enrichment, Logger};
 use ufw_daemon::management_api::{cli, rest, ApiError, ControlPlane, Router};
 use ufw_daemon::policy_loader;
 use ufw_daemon::policy_store::describe;
-use ufw_daemon::selfcheck::{SelfMonitor, Snapshot};
+use ufw_daemon::selfcheck::{policy_fingerprint, SelfMonitor, Snapshot};
 use ufw_daemon::signatures;
 use ufw_daemon::state::{self, DaemonState, Health};
 use ufw_daemon::watchdog::Watchdog;
@@ -788,7 +788,7 @@ fn run() -> Result<(), String> {
             let policy_on_disk_hash = if drift_tick % 10 == 1 {
                 policy_loader::load(&config.policy)
                     .ok()
-                    .map(|l| l.policy.ruleset_hash)
+                    .map(|l| policy_fingerprint(&l.policy))
             } else {
                 None
             };
@@ -799,7 +799,7 @@ fn run() -> Result<(), String> {
                 dropped_total: stats.dropped_queue_full,
                 kernel_connected: daemon.kernel().connected,
                 supervised: had_kernel,
-                policy_installed_hash: daemon.active_policy().map(|p| p.ruleset_hash),
+                policy_installed_hash: daemon.active_policy().map(|p| policy_fingerprint(&p)),
                 policy_on_disk_hash,
             };
             for a in selfmon.check(&snap) {

@@ -23,6 +23,7 @@
 //! returns alerts again, because a fault that recurs is news.
 
 use ufw_shared::log_types::Severity;
+use ufw_shared::policy_types::CompiledPolicy;
 
 /// A point-in-time reading of the daemon's own health counters.
 #[derive(Debug, Clone, Copy)]
@@ -41,9 +42,10 @@ pub struct Snapshot {
     /// Whether the daemon expects a kernel connection (so a disconnect is a
     /// fault, not a deliberately module-less run).
     pub supervised: bool,
-    /// The ruleset hash the daemon believes it installed, and the one actually
-    /// present on disk. When both are known and differ, the enforced policy has
-    /// drifted from the source of truth. `None` skips the check for this tick.
+    /// The policy the daemon installed, and the one on disk, as
+    /// [`policy_fingerprint`]s. When both are known and differ, the enforced
+    /// policy has drifted from the source of truth. `None` skips the check for
+    /// this tick.
     pub policy_installed_hash: Option<[u8; 32]>,
     pub policy_on_disk_hash: Option<[u8; 32]>,
 }
@@ -93,6 +95,15 @@ pub struct HealthAlert {
     pub kind: HealthKind,
     pub severity: Severity,
     pub detail: String,
+}
+
+/// What the drift check compares two policies by: their content.
+///
+/// Not `ruleset_hash`. That one covers the revision, a number the daemon gives a
+/// policy when it installs it. The file has none, so the two would never agree,
+/// and every healthy host would report drift.
+pub fn policy_fingerprint(policy: &CompiledPolicy) -> [u8; 32] {
+    policy.content_hash()
 }
 
 /// The number of distinct conditions, for the small fixed-size dedup table.
@@ -326,6 +337,35 @@ mod tests {
         let mut s = healthy(1_000);
         s.policy_on_disk_hash = Some([9u8; 32]);
         let a = m.check(&s);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].kind, HealthKind::PolicyDrift);
+    }
+
+    /// The same file, compiled again after it was installed, is not drift; the
+    /// file with one rule changed is. Through the store, because installing is
+    /// what numbers a policy.
+    #[test]
+    fn an_installed_policy_matches_its_own_file() {
+        let file = include_str!("../../policies/base/monitor_baseline.yaml");
+        let compile = |text: &str| {
+            ufw_policy_lang::compile_str("p", text, &Default::default())
+                .policy
+                .expect("compiles")
+        };
+        let edited = file.replace("3389", "3390");
+        let mut store = crate::policy_store::PolicyStore::new();
+        let staged = store.stage(compile(file), "file", 1).expect("a change");
+        store.commit(staged);
+        let installed = store.active_policy().expect("installed");
+        assert_ne!(installed.ruleset_hash, compile(file).ruleset_hash);
+
+        let mut s = healthy(1_000);
+        s.policy_installed_hash = Some(policy_fingerprint(installed));
+        s.policy_on_disk_hash = Some(policy_fingerprint(&compile(file)));
+        assert!(SelfMonitor::new(60).check(&s).is_empty());
+
+        s.policy_on_disk_hash = Some(policy_fingerprint(&compile(&edited)));
+        let a = SelfMonitor::new(60).check(&s);
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].kind, HealthKind::PolicyDrift);
     }
