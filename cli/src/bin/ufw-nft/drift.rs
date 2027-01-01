@@ -5,6 +5,8 @@
 //! another name, in a table that is switched off (`flags dormant`) and so decides
 //! nothing, listed in the same words, and removed again.
 
+use ufw_shared::hash::{hex, sha256};
+
 use crate::state::State;
 use crate::{is_missing_table, nft_pipe, nft_run, with_root_hint};
 
@@ -25,14 +27,47 @@ pub enum Drift {
 /// Compare the kernel's rules with those `st` says were applied. Call it while
 /// holding the [`crate::state::Lock`].
 pub fn check(st: &State) -> Result<Drift, String> {
+    check_known(st, &mut String::new())
+}
+
+/// The same for somebody who asks every minute. `known` stands for the last listing
+/// that was found to be right; if it has not changed, nothing is loaded.
+pub fn check_known(st: &State, known: &mut String) -> Result<Drift, String> {
     let Some(have) = listing("ufw")? else {
         return Ok(Drift::Gone);
     };
+    let print = hex(&sha256(
+        format!("{}\0{}", have.join("\n"), st.ruleset).as_bytes(),
+    ));
+    if *known == print {
+        return Ok(Drift::None);
+    }
+    let found = compare_with_twin(st, &have)?;
+    if found == Drift::None {
+        *known = print;
+    }
+    Ok(found)
+}
+
+/// For `status`: one sentence if the loaded rules are not the applied ones.
+pub fn warning() -> Option<&'static str> {
+    let _lock = crate::state::Lock::take().ok()?;
+    let st = crate::state::load().filter(|st| !st.ruleset.is_empty())?;
+    match check(&st) {
+        Ok(Drift::None) | Err(_) => None,
+        Ok(_) => Some(
+            "the loaded rules are not the ones that were applied: something else has changed or \
+             removed them. To load them again: sudo systemctl restart firewall-policy",
+        ),
+    }
+}
+
+fn compare_with_twin(st: &State, have: &[String]) -> Result<Drift, String> {
     nft_pipe(&twin_of(&st.ruleset), false)?;
     let want = listing(TWIN);
     let _ = nft_run(&["delete", "table", "inet", TWIN]);
     let want = want?.ok_or("the kernel has no rules to compare with")?;
-    Ok(compare(&want, &have))
+    Ok(compare(&want, have))
 }
 
 fn twin_of(ruleset: &str) -> String {

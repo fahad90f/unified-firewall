@@ -168,6 +168,84 @@ step_after_update() {
     is "443 from a visitor" "$(reach $VISITOR 443)" no
 }
 
+# The alerts, with the real systemd, journal and sshd, and a pretend webhook.
+step_alerts() {
+    network
+    is "the timer is" "$(systemctl is-enabled ufw-alerts.timer)" disabled
+    hook=162.159.1.1 secret=s3cr3t-T0ken
+    ip -n internet addr add $hook/32 dev net0
+    cp /etc/hosts /src/hosts; echo "$hook discord.com" >> /etc/hosts
+    ( cd /src; ec="-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes"
+      openssl req -x509 $ec -days 2 -keyout ca.key -out ca.pem -subj /CN=test
+      openssl req $ec -keyout h.key -out h.csr -subj /CN=discord.com
+      echo 'subjectAltName=DNS:discord.com' > h.ext
+      openssl x509 -req -in h.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile h.ext -out h.pem
+    ) 2>/dev/null
+    systemctl set-environment CURL_CA_BUNDLE=/src/ca.pem
+    cat > /src/hook.py <<'P'
+import http.server, ssl, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers['Content-Length'])).decode()
+        open('/src/got', 'a').write(body + '\n')
+        self.send_response(204); self.end_headers()
+    def log_message(self, *a): pass
+s = http.server.ThreadingHTTPServer((sys.argv[1], 443), H)
+c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain('/src/h.pem', '/src/h.key')
+s.socket = c.wrap_socket(s.socket, server_side=True); s.serve_forever()
+P
+    : > /src/got
+    setsid ip netns exec internet python3 /src/hook.py $hook >/dev/null 2>&1 &
+    printf '[Service]\nExecStart=/bin/sleep infinity\n' > /etc/systemd/system/demo.service
+    systemctl daemon-reload; systemctl start demo
+    sed -i 's/^# services = .*/services = demo/' /etc/unified-firewall/alerts.conf
+    echo "https://discord.com/api/webhooks/1/$secret" | firewall alerts set-webhook >"$REPORT" 2>&1
+    is "set-webhook ends with" "$?" 0
+    systemctl enable --now ufw-alerts.timer 2>/dev/null
+    for _ in $(seq 30); do [ -s /src/got ] && break; sleep 1; done
+    n() { wc -l < /src/got; }
+    look() { systemctl start ufw-alerts; }
+    is "messages after the timer's first run" "$(n)" 1
+    check "it watches the named service" grep -q 'Services: .*demo' /src/got
+    look; look; is "messages when nothing happens" "$(n)" 1
+
+    # A login, and a line that only claims to be one.
+    ls -A /root > /src/root_before
+    mkdir -p -m 700 /root/.ssh; ssh-keygen -q -t ed25519 -N '' -f /src/me
+    cp /src/me.pub /root/.ssh/authorized_keys; chmod 600 /root/.ssh/authorized_keys
+    setpriv --reuid=65534 --clear-groups logger -t sshd 'Accepted publickey for root from 203.0.113.99 port 1 ssh2'
+    ip netns exec internet timeout 20 ssh -n -i /src/me -b $VISITOR -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR root@$SERVER true
+    is "a real login ends with" "$?" 0
+    look; is "messages after a login" "$(n)" 2
+    check "it names the address" grep -q "root.* from $VISITOR" /src/got
+    check_not "a line from anybody is not believed" grep -q 203.0.113.99 /src/got
+
+    systemctl kill -s KILL demo; nft delete table inet ufw; sleep 1
+    look; is "messages after a service died and the rules went" "$(n)" 3
+    check "it names the service" sh -c 'tail -1 /src/got | grep -q "demo. has failed"'
+    check "and the rules" sh -c 'tail -1 /src/got | grep -q "rules have been removed"'
+    check_not "nothing was put back" nft list table inet ufw
+    systemctl restart firewall-policy; systemctl reset-failed demo; systemctl start demo
+    look; is "messages when all is well again" "$(n)" 4
+    sed -i 's/^restore_rules = .*/restore_rules = yes/' /etc/unified-firewall/alerts.conf
+    nft delete table inet ufw; look
+    check "asked to, it puts the rules back" nft list table inet ufw
+    is "443 from a visitor" "$(reach $VISITOR 443)" no
+
+    check_not "the address is in no log" sh -c "journalctl --no-pager | grep -q $secret"
+    is "lines in the log that only say it ran" "$(journalctl -u ufw-alerts --no-pager | grep -c 'Starting\|Finished\|Deactivated')" 0
+    journalctl -u ufw-alerts --no-pager -o cat >"$REPORT"
+    systemctl disable --now ufw-alerts.timer 2>/dev/null
+    systemctl stop demo; rm /etc/systemd/system/demo.service; systemctl daemon-reload
+    systemctl unset-environment CURL_CA_BUNDLE; cat /src/hosts > /etc/hosts
+    # What the login has left behind.
+    rm /root/.ssh/authorized_keys
+    for f in $(ls -A /root | grep -vxF -f /src/root_before); do rm -r "/root/$f"; done
+    cp /src/build/linux/alerts.conf /etc/unified-firewall/alerts.conf
+    rm /etc/unified-firewall/alerts-webhook
+}
+
 step_reinstall() {
     policy=/etc/unified-firewall/policies/server/web_server_behind_proxy.yaml
     echo "# my change" >> $policy
@@ -222,6 +300,7 @@ step_deb() {
     check_not "no kernel module was built" ls -d /var/lib/dkms/unified-firewall
     is "the WAF is" "$(systemctl is-enabled ufw-waf)" disabled
     is "the timer for Cloudflare's list is" "$(systemctl is-enabled ufw-cloudflare.timer)" disabled
+    is "the timer for alerts is" "$(systemctl is-enabled ufw-alerts.timer)" disabled
     is "the token is for" "$(stat -c '%a %U' /etc/unified-firewall/console-token)" "600 root"
     dpkg --purge unified-firewall >"$REPORT" 2>&1; is "dpkg --purge ends with" "$?" 0
     left_behind

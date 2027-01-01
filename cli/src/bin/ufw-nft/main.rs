@@ -33,6 +33,7 @@
 //! Everything lives in one table, `inet ufw`, so `revert` removes exactly what
 //! this tool added and touches no other firewall rules on the host.
 
+mod alerts;
 mod cloudflare;
 mod dashboard;
 mod drift;
@@ -85,6 +86,7 @@ fn main() -> ExitCode {
         Some("dashboard") => cmd_dashboard(rest),
         Some("knock") => cmd_knock(rest),
         Some("learn") => learn::cmd_learn(rest),
+        Some("alerts") => alerts::cmd_alerts(rest),
         Some("cloudflare") => cloudflare::cmd_cloudflare(rest),
         Some("license") => license::cmd_license(rest),
         Some("-h") | Some("--help") | None => {
@@ -143,6 +145,10 @@ USAGE:
     ufw-nft cloudflare update             Get the current list, check it, and put it into force in the
                                           loaded rules, the WAF and the never-block list. Any doubt
                                           keeps the last good one ({timer} runs this).
+    ufw-nft alerts status|test            Show what is reported and where to; send a test message
+    ufw-nft alerts set-webhook            Ask for the address to send alerts to (kept for root only)
+    ufw-nft alerts check                  Look once: changed rules, stopped services, SSH logins from
+                                          new addresses, attacks ({alerts} runs this every minute)
     ufw-nft license activate <KEY>        Activate this machine (node-locked, one key one machine)
     ufw-nft license status [--refresh]    Show the license state (and re-check online with --refresh)
     ufw-nft license check                 Re-validate online. A lapsed key blocks changes; loaded
@@ -165,7 +171,8 @@ A bare policy name is looked up under {POLICY_DIR} —
 Rules of this one host (its SSH port, where its deploys fetch from) belong in
 {LOCAL_RULES}. They are added to every policy
 loaded here, and no upgrade changes that file.",
-        timer = cloudflare::TIMER
+        timer = cloudflare::TIMER,
+        alerts = alerts::TIMER
     );
 }
 
@@ -806,6 +813,9 @@ fn cmd_knock(args: &[String]) -> Result<(), String> {
 
 fn cmd_status() -> Result<(), String> {
     if let Some(warning) = license::warning() {
+        eprintln!("\u{26a0} {warning}");
+    }
+    if let Some(warning) = drift::warning() {
         eprintln!("\u{26a0} {warning}");
     }
     let out = nft_run(&["-t", "list", "table", "inet", "ufw"])?;

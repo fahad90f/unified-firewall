@@ -63,6 +63,8 @@ reboot
 step cloudflare
 reboot
 step after_update
+reboot
+step alerts
 step reinstall
 step uninstall
 step deb

@@ -63,7 +63,7 @@ STATE_DIR="/var/lib/unified-firewall"
 LOG_DIR="/var/log/unified-firewall"
 RUN_DIR="/run/unified-firewall"
 KSRC="/usr/src/unified-firewall-$VERSION"
-SERVICES="ufw-cloudflare.timer ufw-cloudflare.service ufw-license-check.timer ufw-license-check.service ufw-nft.service ufw-waf.service ufw-daemon.service firewall-policy.service"
+SERVICES="ufw-alerts.timer ufw-alerts.service ufw-cloudflare.timer ufw-cloudflare.service ufw-license-check.timer ufw-license-check.service ufw-nft.service ufw-waf.service ufw-daemon.service firewall-policy.service"
 PROGRAMS="firewall ufw-nft ufwctl ufw-daemon ufw-waf"
 
 have_systemd() { [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; }
@@ -102,7 +102,7 @@ if [ "${1:-}" = "--uninstall" ]; then
     fi
     rm -f "$STATE_DIR/ufw-nft-state.json" "$STATE_DIR/ufw-nft.lock" \
           "$STATE_DIR/ufw-daemon-status.json" "$STATE_DIR/ufw-waf-status.json" \
-          "$STATE_DIR/cloudflare-ips.conf"
+          "$STATE_DIR/cloudflare-ips.conf" "$STATE_DIR/alerts-state.json"
     # The kernel module of any version, unless a .deb owns it.
     for src in /usr/src/unified-firewall-*; do
         [ -d "$src" ] || continue
@@ -241,6 +241,7 @@ if [ ! -s "$ETC/console-token" ]; then
 fi
 [ -e "$ETC/never-block.conf" ] || \
     install -m 0644 "$HERE/build/linux/never-block.conf" "$ETC/never-block.conf"
+[ -e "$ETC/alerts.conf" ] || install -m 0644 "$HERE/build/linux/alerts.conf" "$ETC/alerts.conf"
 WAF_NEW=0
 [ -e "$ETC/waf.toml" ] || {
     WAF_NEW=1
@@ -336,6 +337,9 @@ if have_systemd; then
     # Keeps the list of Cloudflare's addresses current. Off until you want it.
     install -m 0644 "$HERE/build/linux/ufw-cloudflare.service" "$UNIT_DIR/ufw-cloudflare.service"
     install -m 0644 "$HERE/build/linux/ufw-cloudflare.timer"   "$UNIT_DIR/ufw-cloudflare.timer"
+    # Reports to a webhook. Off until you have set one.
+    install -m 0644 "$HERE/build/linux/ufw-alerts.service" "$UNIT_DIR/ufw-alerts.service"
+    install -m 0644 "$HERE/build/linux/ufw-alerts.timer"   "$UNIT_DIR/ufw-alerts.timer"
     systemctl daemon-reload || true
     # Order matters: load the ruleset first (records state for the dashboard and
     # for future boots), then the observers, then the console. `enable --now`

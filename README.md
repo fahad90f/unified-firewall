@@ -227,6 +227,11 @@ faked green (see [`docs/design/advanced_detection_status.md`](docs/design/advanc
   (see access control below). Your proxy's ranges
   (`/etc/unified-firewall/never-block.conf`), the gateway and whoever is logged
   in over SSH can never be blocked.
+- **Alerts to a webhook** (Discord's format, or plain JSON), off until you set one:
+  rules that something else changed or removed, a service that stopped, an SSH login
+  from a new address, a wave of attacks. Limited in number, without the contents of
+  any request. It can also load the applied rules again. See
+  [`docs/deployment/monitoring.md`](docs/deployment/monitoring.md#alerts-to-your-phone).
 - **IDS/IPS engine.** A Suricata-subset rule engine over the event stream, plus
   the in-kernel DPI signature set the daemon compiles and ships as a table.
 - **Beaconing detection.** Flags command-and-control callbacks by the regularity

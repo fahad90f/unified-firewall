@@ -28,7 +28,7 @@ mod pcap;
 mod ports;
 mod rbac;
 mod respond;
-mod ruleset;
+pub mod ruleset;
 pub mod services;
 mod threatintel;
 mod tls;

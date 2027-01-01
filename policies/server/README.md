@@ -116,6 +116,13 @@ it ran.
 If you edited one of the files here, an upgrade leaves it as it is and puts the new
 version next to it as `<name>.new`.
 
+### Being told
+
+`sudo firewall alerts set-webhook` and `sudo systemctl enable --now ufw-alerts.timer`:
+a message when something else changes the rules, a service stops, somebody logs in
+over SSH from a new address, or attacks pile up
+([monitoring.md](../../docs/deployment/monitoring.md#alerts-to-your-phone)).
+
 ## The two mechanisms worth taking away
 
 **`allow-inspect` is how you open a port without going blind on it.** A plain

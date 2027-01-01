@@ -48,6 +48,7 @@ const SERVICE_UNITS: &[&str] = &[
     "firewall-policy.service",
     "ufw-license-check.service",
     "ufw-cloudflare.service",
+    "ufw-alerts.service",
 ];
 
 #[test]

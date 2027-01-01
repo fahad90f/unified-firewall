@@ -12,6 +12,7 @@
 #   /lib/systemd/system/ufw-license-check.{service,timer}  (periodic re-check)
 #   /lib/systemd/system/ufw-cloudflare.{service,timer}  (off; keeps the list of
 #                                                Cloudflare's addresses current)
+#   /lib/systemd/system/ufw-alerts.{service,timer}  (off; reports to a webhook)
 #   /usr/share/unified-firewall/{policies,sig-rules}      (package-managed refs)
 #   /usr/src/unified-firewall-<version>/                  (kernel module source; built only on request)
 #   /etc/unified-firewall/daemon.toml                     (monitor-mode conffile)
@@ -91,13 +92,13 @@ sed 's#/usr/local/bin/ufw-nft#/usr/bin/ufw-nft#g' "$ROOT/build/linux/firewall.sh
 chmod 0755 "$STAGE/usr/bin/firewall"
 
 # systemd units, with ExecStart paths moved to /usr/bin.
-for u in firewall-policy ufw-daemon ufw-waf ufw-nft ufw-license-check ufw-cloudflare; do
+for u in firewall-policy ufw-daemon ufw-waf ufw-nft ufw-license-check ufw-cloudflare ufw-alerts; do
     sed 's#/usr/local/bin/#/usr/bin/#g' "$ROOT/build/linux/$u.service" \
         > "$STAGE/lib/systemd/system/$u.service"
     chmod 0644 "$STAGE/lib/systemd/system/$u.service"
 done
 # The timers (no ExecStart to rewrite).
-for t in ufw-license-check ufw-cloudflare; do
+for t in ufw-license-check ufw-cloudflare ufw-alerts; do
     install -m 0644 "$ROOT/build/linux/$t.timer" "$STAGE/lib/systemd/system/$t.timer"
 done
 
@@ -172,6 +173,7 @@ CONF
 chmod 0600 "$STAGE/etc/unified-firewall/daemon.toml"
 install -m 0644 "$ROOT/build/linux/never-block.conf" "$STAGE/etc/unified-firewall/never-block.conf"
 install -m 0644 "$ROOT/build/linux/waf.toml" "$STAGE/etc/unified-firewall/waf.toml"
+install -m 0644 "$ROOT/build/linux/alerts.conf" "$STAGE/etc/unified-firewall/alerts.conf"
 
 # Licensing config as a conffile. Installing it turns licensing ON: `ufw-nft
 # apply` then requires an activated key on this machine. The daemon and the
@@ -335,6 +337,8 @@ anywhere, no other port):
     never changes that file.
     Cloudflare's address ranges change now and then. To have them fetched and
     checked every day:  sudo systemctl enable --now ufw-cloudflare.timer
+    To be told when rules are changed, a service stops, somebody logs in from a
+    new address or attacks pile up: sudo firewall alerts set-webhook
     For anything else start from a file in /etc/unified-firewall/policies.
     default_deny lets nothing in, SSH included, until you add your own rules.
 
@@ -388,6 +392,7 @@ cat > "$STAGE/DEBIAN/conffiles" <<'CONFF'
 /etc/unified-firewall/license.conf
 /etc/unified-firewall/never-block.conf
 /etc/unified-firewall/waf.toml
+/etc/unified-firewall/alerts.conf
 CONFF
 
 # postinst: seed /etc, say what will change, enable + start services.
@@ -489,7 +494,7 @@ set -e
 # During an upgrade everything keeps running, the rules above all.
 [ "$1" != "upgrade" ] || exit 0
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-    for t in ufw-license-check ufw-cloudflare; do
+    for t in ufw-license-check ufw-cloudflare ufw-alerts; do
         systemctl disable --now "$t.timer" >/dev/null 2>&1 || true
     done
     for s in ufw-nft ufw-waf ufw-daemon firewall-policy; do

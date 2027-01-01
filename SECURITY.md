@@ -152,5 +152,13 @@ been received yet — this section is where reporters will be listed as they are
   auto-response engine or the honeypot. `cli/tests/console_access_netns.rs`
   tests each of these. Do not expose the console; if you must, front it with the mTLS +
   RBAC build (`--features tls`) and an SSH tunnel — never a bare port.
+- Whoever has the address of a webhook can write to that channel. `firewall alerts`
+  keeps it in `/etc/unified-firewall/alerts-webhook`, readable by root only, hands it
+  to `curl` over its standard input and never prints it, not in an error either
+  (`cli/tests/alerts_netns.rs`). Alerts help against what happens before somebody is
+  root on the host, not after: root can turn them off.
+- `firewall status` and the alerts compare the loaded rules with the applied policy.
+  They look at this firewall's own table. Another table that drops or counts more is
+  not a change to it.
 - The licensing signing secret and the Supabase service-role key are
   **server-side only** and never shipped in the client or the `.deb`.

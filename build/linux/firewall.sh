@@ -17,6 +17,9 @@
 #                                   outbound rules from it; blocks nothing
 #   firewall cloudflare status      the list of Cloudflare's addresses and who uses
 #                                   it; `update` fetches and checks the current one
+#   firewall alerts set-webhook     be told when rules change, a service stops,
+#                                   somebody logs in from a new address, or
+#                                   attacks pile up; `status`, `test`
 #   firewall license activate KEY   activate this machine (node-locked, monthly)
 #   firewall license status         show license state (--refresh to re-check)
 #
