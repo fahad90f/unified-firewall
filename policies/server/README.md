@@ -59,6 +59,23 @@ It lists the connections that are open now and that the policy would stop the ne
 time, and the git repositories in those folders that fetch over SSH. It cannot know
 about a program that is not connected at that moment.
 
+### Each application only what it needs
+
+The policy lets every program on the server connect to any address on port 443. If
+your applications run as users of their own, `user:` in an outbound rule closes
+that: nothing for the database, port 443 for the site. `local-rules.yaml` has the
+example. The server can tell you what to write:
+
+```sh
+sudo firewall learn start       # notes which user connects where; blocks nothing
+sudo firewall learn show
+sudo firewall learn propose     # prints rules for you to review; loads nothing
+sudo firewall learn stop
+```
+
+Learning ends with a restart of the server, and it knows only what happened while
+it ran.
+
 If you edited one of the files here, an upgrade leaves it as it is and puts the new
 version next to it as `<name>.new`.
 

@@ -353,6 +353,10 @@ fn emit_module_header(policy: &CompiledPolicy, ordered: &[CompiledRule]) -> Stri
         ordered.len()
     );
     s.push_str("#pragma once\n\n#include \"policy_structs.h\"\n\n");
+    if ordered.iter().any(|r| !r.users.is_empty()) {
+        // Without its `user:` a rule would mean everybody.
+        s.push_str("#error \"this policy has `user:` rules, which only nftables can enforce\"\n\n");
+    }
     let _ = writeln!(
         s,
         "#define UFW_ABI_REVISION_EXPECTED {}",
@@ -524,6 +528,9 @@ fn emit_json(policy: &CompiledPolicy, ordered: &[CompiledRule], offloaded: &[u32
         w.bool_field("needs_dpi", r.dpi.is_some());
         w.bool_field("log", r.log);
         w.str_array_field("tags", r.tags.iter().map(|s| s.as_str()));
+        if !r.users.is_empty() {
+            w.str_array_field("users", r.users.iter().map(|s| s.as_str()));
+        }
         w.end_object();
     }
     w.end_array();
@@ -1162,6 +1169,17 @@ fn nft_rule(
                 .collect::<Vec<_>>()
                 .join(", ");
             parts.push(format!("{key} {{ {names} }}"));
+        }
+        if !r.users.is_empty() {
+            let users: Vec<String> = r
+                .users
+                .iter()
+                .map(|u| match u.parse::<u32>() {
+                    Ok(id) => id.to_string(),
+                    Err(_) => format!("\"{}\"", nft_quoted(u)),
+                })
+                .collect();
+            parts.push(format!("meta skuid {{ {} }}", users.join(", ")));
         }
         if let Some(n) = r.protocol.number() {
             parts.push(format!("meta l4proto {n}"));

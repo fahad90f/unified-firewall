@@ -308,6 +308,7 @@ pub struct Scenario {
     pub dpi: Option<DpiScan>,
     pub interface: Option<String>,
     pub minute_of_week: Option<u16>,
+    pub user: Option<String>,
 }
 
 impl Scenario {
@@ -322,6 +323,7 @@ impl Scenario {
             dpi: None,
             interface: None,
             minute_of_week: None,
+            user: None,
         }
     }
 
@@ -331,6 +333,7 @@ impl Scenario {
         ctx.dpi = self.dpi.clone();
         ctx.interface = self.interface.as_deref();
         ctx.minute_of_week = self.minute_of_week;
+        ctx.user = self.user.as_deref();
         ctx
     }
 }
@@ -473,6 +476,7 @@ pub fn default_scenarios(policy: &CompiledPolicy) -> Vec<Scenario> {
     let mut dpi_results: Vec<Option<DpiScan>> = vec![None];
     let mut interfaces: Vec<Option<String>> = vec![None];
     let mut minutes: Vec<Option<u16>> = vec![None];
+    let mut users: Vec<Option<String>> = vec![None];
 
     for rule in &policy.rules {
         if rule.protocol != Protocol::Any && !protocols.contains(&rule.protocol) {
@@ -519,6 +523,10 @@ pub fn default_scenarios(policy: &CompiledPolicy) -> Vec<Scenario> {
         for iface in &rule.interfaces {
             push_unique(&mut interfaces, Some(iface.clone()));
         }
+        for user in &rule.users {
+            push_unique(&mut users, Some("somebody-else".into()));
+            push_unique(&mut users, Some(user.clone()));
+        }
         if let Some(w) = &rule.schedule {
             push_unique(&mut minutes, Some(w.start_minute));
             push_unique(&mut minutes, Some(w.end_minute.saturating_sub(1)));
@@ -544,6 +552,7 @@ pub fn default_scenarios(policy: &CompiledPolicy) -> Vec<Scenario> {
     subsample(&mut dpi_results, 6);
     subsample(&mut interfaces, 4);
     subsample(&mut minutes, 4);
+    subsample(&mut users, 6);
 
     let directions = [Direction::Outbound, Direction::Inbound];
     let radices = [
@@ -555,6 +564,7 @@ pub fn default_scenarios(policy: &CompiledPolicy) -> Vec<Scenario> {
         dpi_results.len(),
         interfaces.len(),
         minutes.len(),
+        users.len(),
     ];
     let total: usize = radices.iter().product();
 
@@ -581,6 +591,7 @@ pub fn default_scenarios(policy: &CompiledPolicy) -> Vec<Scenario> {
         let dpi = dpi_results[idx[5]].clone();
         let iface = interfaces[idx[6]].clone();
         let minute = minutes[idx[7]];
+        let user = users[idx[8]].clone();
 
         let src: IpAddr = if dst.is_ipv6() {
             "2001:db8::9".parse().unwrap()
@@ -589,7 +600,7 @@ pub fn default_scenarios(policy: &CompiledPolicy) -> Vec<Scenario> {
         };
         out.push(Scenario {
             name: format!(
-                "{} {} -> {}:{} app={} dpi={} if={} t={}",
+                "{} {} -> {}:{} app={} dpi={} if={} t={} user={}",
                 protocol.as_str(),
                 direction.as_str(),
                 dst,
@@ -600,6 +611,7 @@ pub fn default_scenarios(policy: &CompiledPolicy) -> Vec<Scenario> {
                     .unwrap_or_else(|| "-".into()),
                 iface.as_deref().unwrap_or("-"),
                 minute.map(|m| m.to_string()).unwrap_or_else(|| "-".into()),
+                user.as_deref().unwrap_or("-"),
             ),
             direction,
             protocol,
@@ -609,6 +621,7 @@ pub fn default_scenarios(policy: &CompiledPolicy) -> Vec<Scenario> {
             dpi,
             interface: iface,
             minute_of_week: minute,
+            user,
         });
         i += stride;
     }

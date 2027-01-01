@@ -134,6 +134,7 @@ struct Cells {
     ports: Vec<u16>,
     identities: Vec<Option<AppIdentity>>,
     scans: Vec<Option<DpiScan>>,
+    users: Vec<Option<String>>,
 }
 
 impl Cells {
@@ -150,6 +151,7 @@ impl Cells {
             * p
             * self.identities.len() as u64
             * self.scans.len() as u64
+            * self.users.len() as u64
     }
 }
 
@@ -362,6 +364,18 @@ fn scan_cells(policy: &CompiledPolicy) -> Vec<Option<DpiScan>> {
     out
 }
 
+/// No user, one that no rule names, and each one that a rule does. Just the first
+/// of them if the policy has no `user:`.
+fn user_cells(policy: &CompiledPolicy) -> Vec<Option<String>> {
+    let named: BTreeSet<&String> = policy.rules.iter().flat_map(|r| &r.users).collect();
+    let mut out = vec![None];
+    if !named.is_empty() {
+        out.push(Some("somebody-else".into()));
+        out.extend(named.into_iter().map(|u| Some(u.clone())));
+    }
+    out
+}
+
 fn cells(policy: &CompiledPolicy) -> Cells {
     let mut protocols: BTreeSet<u16> = BTreeSet::new();
     for rule in &policy.rules {
@@ -390,6 +404,7 @@ fn cells(policy: &CompiledPolicy) -> Cells {
         ports: port_cells(policy),
         identities: identity_cells(policy),
         scans: scan_cells(policy),
+        users: user_cells(policy),
     }
 }
 
@@ -417,9 +432,9 @@ pub fn equivalence_classes(policy: &CompiledPolicy) -> impl Iterator<Item = Scen
 struct ClassIter {
     cells: Cells,
     // One index per dimension, most-significant (slowest) first:
-    // protocol, direction, src, dst, sport, dport, identity, scan — matching
-    // the loop nesting, so scan (last) advances fastest.
-    idx: [usize; 8],
+    // protocol, direction, src, dst, sport, dport, identity, scan, user — matching
+    // the loop nesting, so user (last) advances fastest.
+    idx: [usize; 9],
     done: bool,
 }
 
@@ -435,12 +450,12 @@ impl ClassIter {
             || cells.scans.is_empty();
         ClassIter {
             cells,
-            idx: [0; 8],
+            idx: [0; 9],
             done,
         }
     }
 
-    fn lens(&self) -> [usize; 8] {
+    fn lens(&self) -> [usize; 9] {
         // Addresses and ports appear twice — source and destination.
         let a = self.cells.addresses.len();
         let p = self.cells.ports.len();
@@ -453,6 +468,7 @@ impl ClassIter {
             p,
             self.cells.identities.len(),
             self.cells.scans.len(),
+            self.cells.users.len(),
         ]
     }
 
@@ -494,6 +510,7 @@ impl ClassIter {
             dpi: self.cells.scans[self.idx[7]].clone(),
             interface: None,
             minute_of_week: None,
+            user: self.cells.users[self.idx[8]].clone(),
         }
     }
 }
@@ -535,46 +552,12 @@ pub fn prove_equivalence(policy: &CompiledPolicy) -> Proof {
 
     let models: Vec<DecisionModel> = compile_all(policy).into_iter().map(|a| a.model).collect();
 
+    // Exactly the classes counted above, less those that mix address families.
     let mut checked = 0u64;
-    for protocol in &cells.protocols {
-        for direction in &cells.directions {
-            for src in &cells.addresses {
-                for dst in &cells.addresses {
-                    // Mixing families is not a flow any stack produces, and
-                    // including it would inflate the class count with cases
-                    // that cannot occur.
-                    if src.is_ipv4() != dst.is_ipv4() {
-                        continue;
-                    }
-                    for sport in &cells.ports {
-                        for dport in &cells.ports {
-                            for identity in &cells.identities {
-                                for scan in &cells.scans {
-                                    let scenario = Scenario {
-                                        name: format!(
-                                            "{:?}/{}/{src}:{sport}->{dst}:{dport}",
-                                            protocol,
-                                            direction.as_str()
-                                        ),
-                                        direction: *direction,
-                                        protocol: *protocol,
-                                        src: (*src, *sport),
-                                        dst: (*dst, *dport),
-                                        identity: identity.clone(),
-                                        dpi: scan.clone(),
-                                        interface: None,
-                                        minute_of_week: None,
-                                    };
-                                    checked += 1;
-                                    if let Some(d) = disagreement(policy, &models, &scenario) {
-                                        return Proof::Divergence(Box::new(d));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    for scenario in ClassIter::new(cells) {
+        checked += 1;
+        if let Some(d) = disagreement(policy, &models, &scenario) {
+            return Proof::Divergence(Box::new(d));
         }
     }
     Proof::Total { classes: checked }

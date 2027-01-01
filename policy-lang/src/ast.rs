@@ -149,6 +149,8 @@ pub struct Rule {
     pub stateful: Option<Spanned<String>>,
     pub rate_limit: Option<RateLimit>,
     pub tags: Vec<Spanned<String>>,
+    /// `user:`. An empty list that was written is a mistake, not "everybody".
+    pub users: Option<(Span, Vec<Spanned<String>>)>,
 }
 
 /// One side of a rule's network scope.
@@ -375,6 +377,10 @@ pub fn retarget_spans(doc: &mut PolicyDocument, to: Span) {
             scalar(&mut s.start, to);
             scalar(&mut s.end, to);
         }
+        if let Some((span, users)) = &mut r.users {
+            one(span, to);
+            list(users, to);
+        }
         if let Some(rl) = &mut r.rate_limit {
             one(&mut rl.span, to);
             scalar(&mut rl.rate, to);
@@ -423,6 +429,7 @@ pub const RULE_KEYS: &[&str] = &[
     "stateful",
     "rate_limit",
     "tags",
+    "user",
 ];
 
 pub const ENDPOINT_KEYS: &[&str] = &["addresses", "zones", "zone", "ports", "negate"];

@@ -13,6 +13,8 @@
 #   firewall revert                 remove everything this tool loaded
 #   firewall check <policy>         what it would open and close on this host;
 #                                   loads nothing
+#   firewall learn start|propose    note which user connects where, and propose
+#                                   outbound rules from it; blocks nothing
 #   firewall license activate KEY   activate this machine (node-locked, monthly)
 #   firewall license status         show license state (--refresh to re-check)
 #

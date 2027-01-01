@@ -244,6 +244,7 @@ fn same_predicate_and_action(a: &CompiledRule, b: &CompiledRule) -> bool {
         && a.dpi == b.dpi
         && a.interfaces == b.interfaces
         && a.schedule == b.schedule
+        && a.users == b.users
 }
 
 // ===========================================================================
@@ -389,6 +390,11 @@ pub fn covers(wide: &CompiledRule, narrow: &CompiledRule) -> bool {
     if !wide.interfaces.is_empty() && wide.interfaces != narrow.interfaces {
         return false;
     }
+    if !wide.users.is_empty()
+        && (narrow.users.is_empty() || !narrow.users.iter().all(|u| wide.users.contains(u)))
+    {
+        return false;
+    }
 
     if !wide.source.covers(&narrow.source) || !wide.dest.covers(&narrow.dest) {
         return false;
@@ -461,6 +467,7 @@ fn try_merge(a: &mut CompiledRule, b: &CompiledRule) -> bool {
         || a.dpi != b.dpi
         || a.interfaces != b.interfaces
         || a.schedule != b.schedule
+        || a.users != b.users
         || a.log != b.log
         || a.stateful != b.stateful
     {

@@ -114,6 +114,7 @@ rules:
     interfaces: [tun0, utun3]
     schedule: {...}
     rate_limit: {...}             # connection-rate cap on an allow (Linux nft)
+    user: [postgres]              # whose programs; outbound, Linux nft only (see below)
     stateful: true                # keep a permitted flow permitted (see below)
     log: true
     tags: [baseline]
@@ -165,6 +166,35 @@ by `ufw-nft status` and the console are exact.
   the same budgets. TCP packets that are answers (ACK or RST) are counted and not
   logged: late ones from a busy upstream look like a port scan. A scan that is
   made of such packets is therefore not seen in the log.
+
+### Outbound rules per user
+
+```yaml
+  - id: database-talks-to-nobody
+    priority: 100
+    direction: outbound
+    action: deny
+    user: [postgres]              # names or numbers
+```
+
+The rule is about connections that a program of that local user opens. In nftables
+it is `meta skuid`. What to know about it:
+
+* It needs `direction: outbound`. A packet that arrives belongs to no user yet.
+* Only nftables on Linux can enforce it. Compiling such a policy for Windows,
+  macOS, the daemon or the kernel module is an error (E0213), because without its
+  user the rule would apply to everybody.
+* `ufw-nft` puts the user's number in the ruleset and refuses a name that this host
+  does not know. Apply again after you recreate a user.
+* It decides who may *start* a connection. Answers to a connection that somebody
+  opened to a service here go out whoever runs the service.
+* A packet of no program (sent by the kernel, or forwarded) matches no `user:`.
+* It does not hold back a program that runs as root, or one that can get another
+  user's program to connect for it. A name server on this host is such a program:
+  whoever may ask it can send small amounts of data out in the questions.
+
+`ufw-nft learn` notes which user connects where and proposes such rules. It never
+blocks (`cli/tests/user_rules_netns.rs`).
 
 ### Endpoints
 

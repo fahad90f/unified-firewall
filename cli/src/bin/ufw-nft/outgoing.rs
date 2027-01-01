@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -24,13 +25,14 @@ pub struct Outgoing {
     pub from: IpAddr,
     /// The program, if this process may look.
     pub program: String,
+    pub uid: u32,
     pub user: String,
 }
 
 /// Every connection that started here and leads to another machine.
 pub fn connections() -> BTreeSet<Outgoing> {
     let owners = services::socket_owners();
-    let users = users();
+    let users = accounts();
     let mut out = BTreeSet::new();
     for (proto, tables) in [
         ("tcp", ["/proc/net/tcp", "/proc/net/tcp6"]),
@@ -49,10 +51,10 @@ pub fn connections() -> BTreeSet<Outgoing> {
                 program: owners
                     .get(&c.inode)
                     .map_or_else(|| "a program".into(), |(_, name)| name.clone()),
+                uid: c.uid,
                 user: users
                     .get(&c.uid)
-                    .cloned()
-                    .unwrap_or_else(|| c.uid.to_string()),
+                    .map_or_else(|| c.uid.to_string(), |a| a.name.clone()),
             });
         }
     }
@@ -103,16 +105,71 @@ fn started_here(table: &str, proto: &str) -> Vec<Row> {
         .collect()
 }
 
-/// Names of the local accounts, by number.
-pub fn users() -> BTreeMap<u32, String> {
+/// One line of /etc/passwd.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub name: String,
+    pub uid: u32,
+    pub shell: String,
+}
+
+impl Account {
+    /// A person's account, as far as its entry tells.
+    pub fn can_log_in(&self) -> bool {
+        self.uid >= 1000 && !self.shell.ends_with("nologin") && !self.shell.ends_with("false")
+    }
+
+    /// No connection seen says little about this one: it keeps the time, renews the
+    /// address or fetches updates now and then, or somebody logs in as it.
+    pub fn talks_rarely(&self) -> bool {
+        let n = self.name.as_str();
+        n.starts_with("systemd-")
+            || n.starts_with('_')
+            || ["ntp", "ntpsec", "chrony", "dhcpcd", "ubuntu"].contains(&n)
+            || self.can_log_in()
+    }
+}
+
+/// The local accounts, by number.
+pub fn accounts() -> BTreeMap<u32, Account> {
     let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
     passwd
         .lines()
         .filter_map(|l| {
-            let mut f = l.split(':');
-            let name = f.next()?;
-            Some((f.nth(1)?.parse().ok()?, name.to_string()))
+            let f: Vec<&str> = l.split(':').collect();
+            let uid = f.get(2)?.parse().ok()?;
+            Some((
+                uid,
+                Account {
+                    name: f[0].to_string(),
+                    uid,
+                    shell: f.get(6).unwrap_or(&"").trim().to_string(),
+                },
+            ))
         })
+        .collect()
+}
+
+/// The number of a user of this host, wherever it keeps them.
+pub fn user_id(name: &str) -> Option<u32> {
+    if let Some(a) = accounts().values().find(|a| a.name == name) {
+        return Some(a.uid);
+    }
+    let mut ask = Command::new("getent");
+    ask.args(["passwd", name]);
+    let out = run_bounded(ask, Duration::from_secs(3)).ok()?;
+    let line = String::from_utf8_lossy(&out.stdout);
+    line.split(':').nth(2)?.parse().ok()
+}
+
+/// Everybody who runs a program here.
+pub fn running_users() -> BTreeSet<u32> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().parse::<u32>().is_ok())
+        .filter_map(|e| Some(e.metadata().ok()?.uid()))
         .collect()
 }
 
@@ -125,6 +182,8 @@ pub struct GitRemote {
     pub url: String,
     pub host: String,
     pub port: u16,
+    /// Whose folder it is, by number.
+    pub owner: u32,
 }
 
 /// The SSH remotes of every repository in `folders`, a few levels down.
@@ -153,12 +212,14 @@ fn walk(dir: &Path, depth: u32, left: &mut u32, out: &mut BTreeSet<GitRemote>) {
             continue;
         }
         let text = std::fs::read(&config).unwrap_or_default();
+        let owner = std::fs::metadata(dir).map_or(0, |m| m.uid());
         out.extend(
             ssh_remotes(&String::from_utf8_lossy(&text)).map(|(url, host, port)| GitRemote {
                 folder: dir.to_path_buf(),
                 url,
                 host,
                 port,
+                owner,
             }),
         );
     }

@@ -146,6 +146,12 @@ opens 80 and 443 to Cloudflare's address ranges only, rate limits SSH per source
 address, and allows outbound DNS, NTP, HTTP and HTTPS. It needs no kernel module.
 Read the comments at the top of the file first: they say what it will block.
 
+Each application can be limited to what it needs: an outbound rule with
+`user: [postgres]` applies to the programs of that user only, and
+`sudo firewall learn start` notes who connects where and proposes such rules. In
+`cli/tests/user_rules_netns.rs` a program of the database user cannot connect out
+and the web application still can.
+
 What no rule names is dropped, counted and logged as `blocked-by-default`, so a
 scan of ports that nothing here mentions reaches the port-scan detector
 (`cli/tests/log_volume_netns.rs`).

@@ -116,9 +116,9 @@ fn stopped_on_the_way_out(
 ) -> String {
     /// How many to print: a list nobody reads helps nobody.
     const SHOWN: usize = 15;
-    let goes = |proto, p: &Peer, port| {
+    let goes = |proto, p: &Peer, port, user: Option<u32>| {
         after
-            .own_says(proto, Direction::Outbound, p, p.here, port)
+            .own_says(proto, Direction::Outbound, p, p.here, port, user)
             .is_some()
     };
     // Where a packet to somebody would leave, asked once per address.
@@ -135,7 +135,7 @@ fn stopped_on_the_way_out(
         } else {
             Protocol::Udp
         };
-        if !goes(proto, peer, c.port) {
+        if !goes(proto, peer, c.port, Some(c.uid)) {
             lines.insert(format!(
                 "    {} (user {})  to  {} port {}/{}\n",
                 c.program, c.user, c.to, c.port, c.proto
@@ -153,11 +153,11 @@ fn stopped_on_the_way_out(
             out.push_str(&format!("    and {} more\n", lines.len() - SHOWN));
         }
     }
-    let to_anyone = |port| {
+    let to_anyone = |port, user| {
         outside
             .strangers
             .iter()
-            .any(|p| goes(Protocol::Tcp, p, port))
+            .any(|p| goes(Protocol::Tcp, p, port, user))
     };
     let blocked: Vec<&GitRemote> = git
         .into_iter()
@@ -165,10 +165,12 @@ fn stopped_on_the_way_out(
         .filter(|r| {
             let known = outgoing::addresses_of(&r.host);
             let ways: Vec<Peer> = known.into_iter().filter_map(Peer::new).collect();
+            // By the one it belongs to, which is who fetches into it.
+            let by = Some(r.owner);
             !if ways.is_empty() {
-                to_anyone(r.port)
+                to_anyone(r.port, by)
             } else {
-                ways.iter().any(|p| goes(Protocol::Tcp, p, r.port))
+                ways.iter().any(|p| goes(Protocol::Tcp, p, r.port, by))
             }
         })
         .collect();
@@ -194,7 +196,7 @@ fn stopped_on_the_way_out(
                 "\n  Git over SSH: {n} found in the folders you named, all still reachable.\n"
             ),
         });
-    } else if !outside.strangers.is_empty() && !to_anyone(22) {
+    } else if !outside.strangers.is_empty() && !to_anyone(22, None) {
         out.push_str(
             "\n  Does this server fetch its code with git over SSH (git@...)? This policy would\n  \
              stop that. To find out, name the folders:  --git-in /srv --git-in /home\n",
@@ -307,7 +309,7 @@ impl<'a> Rules<'a> {
             let Some(to) = s.address_for(from) else {
                 return false;
             };
-            let own = self.own_says(s.proto, Direction::Inbound, from, to, s.port);
+            let own = self.own_says(s.proto, Direction::Inbound, from, to, s.port, None);
             let ufw = self
                 .ufw
                 .map_or(true, |u| u.lets_in(s.proto, s.port, from, to));
@@ -345,6 +347,7 @@ impl<'a> Rules<'a> {
         peer: &Peer,
         here: IpAddr,
         port: u16,
+        user: Option<u32>,
     ) -> Option<String> {
         let Some((policy, model)) = &self.own else {
             return Some(String::new());
@@ -355,6 +358,8 @@ impl<'a> Rules<'a> {
         };
         let mut flow = FlowContext::new(&policy.network_profile, direction, proto, src, dst);
         flow.interface = peer.interface.as_deref();
+        let user = user.map(|u| u.to_string());
+        flow.user = user.as_deref();
         let d = model.decide(&flow);
         if !d.carries_a_session {
             return None;
@@ -386,13 +391,29 @@ impl<'a> Rules<'a> {
         };
         let goes = |proto, port| {
             outside.strangers.iter().any(|p| {
-                self.own_says(proto, Direction::Outbound, p, p.here, port)
+                self.own_says(proto, Direction::Outbound, p, p.here, port, None)
                     .is_some()
             })
         };
+        let accounts = outgoing::accounts();
+        let own_rules: BTreeSet<String> = policy
+            .rules
+            .iter()
+            .flat_map(|r| &r.users)
+            .map(|u| {
+                let a = u.parse().ok().and_then(|n: u32| accounts.get(&n));
+                a.map_or_else(|| u.clone(), |a| a.name.clone())
+            })
+            .collect();
+        let users = if own_rules.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<String> = own_rules.into_iter().collect();
+            format!(" (with rules of their own: {})", names.join(", "))
+        };
         // A port nobody names says what happens to everything that is not named.
         if goes(Protocol::Tcp, 49_999) {
-            return "anywhere, except what a rule denies".into();
+            return format!("anywhere, except what a rule denies{users}");
         }
         let ports: BTreeSet<u16> = policy
             .rules
@@ -403,10 +424,10 @@ impl<'a> Rules<'a> {
             .filter(|p| !matches!(p, 67 | 547)) // DHCP: part of having an address
             .collect();
         if ports.is_empty() {
-            return "nowhere".into();
+            return format!("nowhere{users}");
         }
         let ports: Vec<String> = ports.iter().map(u16::to_string).collect();
-        format!("only to ports {}", ports.join(" "))
+        format!("only to ports {}{users}", ports.join(" "))
     }
 }
 

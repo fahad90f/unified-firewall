@@ -58,6 +58,12 @@ at that moment, and over SSH it loads a default-deny policy only on trial, until
 (`cli/tests/server_policy_netns.rs`), over IPv4. This protects the logins it can
 see: it cannot know about an address you will connect from tomorrow.
 
+**Outbound rules per user.** `user:` limits what the programs of one local user can
+connect to, such as nothing at all for the database. Tested with real packets
+(`cli/tests/user_rules_netns.rs`), over IPv4. It is off until you write such a
+rule. It does not hold back a program that runs as root, and it does not look at
+what is sent to an address that the program may reach.
+
 **Ports published by Docker are not covered.** There are rules for traffic that
 ends on this host and for traffic that starts there, none for what is forwarded.
 `check` says so when it finds forwarding.

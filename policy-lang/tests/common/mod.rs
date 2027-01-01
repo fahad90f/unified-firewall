@@ -26,11 +26,20 @@ pub fn random_policy(seed: u64) -> String {
         let kind = g.pick(&["header", "header", "header", "app", "dpi", "schedule"]);
         let action = g.pick(&["allow", "allow", "deny", "deny", "allow-inspect", "alert"]);
         let protocol = g.pick(&["tcp", "tcp", "udp", "icmp", "any"]);
+        let direction = g.pick(&["inbound", "outbound", "any"]);
         y += &format!(
-            "  - id: r{i}\n    priority: {}\n    action: {action}\n    protocol: {protocol}\n    direction: {}\n",
+            "  - id: r{i}\n    priority: {}\n    action: {action}\n    protocol: {protocol}\n    direction: {direction}\n",
             g.pick(&["10", "20", "30"]),
-            g.pick(&["inbound", "outbound", "any"]),
         );
+        if direction == "outbound" {
+            y += g.pick(&[
+                "",
+                "",
+                "    user: [db]\n",
+                "    user: [app, db]\n",
+                "    user: [app]\n",
+            ]);
+        }
         match kind {
             "header" => {
                 y += &format!("    layer: {}\n", g.pick(&["perimeter", "packet", "packet", "stream"]));

@@ -45,7 +45,20 @@ pub const SUPPORTED_VERSIONS: &[&str] = &["1"];
 /// `default_name` is used as the policy name (and therefore as part of every
 /// derived rule id) when the document has no `metadata.name`.
 pub fn analyze(doc: &ast::PolicyDocument, default_name: &str) -> Outcome<CompiledPolicy> {
+    analyze_for(doc, default_name, &Platform::ALL, None)
+}
+
+/// [`analyze`], knowing what the result is for: see `CompileOptions::platforms`
+/// and `CompileOptions::user_id`.
+pub fn analyze_for(
+    doc: &ast::PolicyDocument,
+    default_name: &str,
+    platforms: &[Platform],
+    user_id: Option<fn(&str) -> Option<u32>>,
+) -> Outcome<CompiledPolicy> {
     let mut a = Analyzer {
+        nftables_only: platforms == [Platform::Linux],
+        user_id,
         diags: Diagnostics::new(),
         address_groups: BTreeMap::new(),
         port_groups: BTreeMap::new(),
@@ -62,6 +75,9 @@ pub fn analyze(doc: &ast::PolicyDocument, default_name: &str) -> Outcome<Compile
 
 struct Analyzer {
     diags: Diagnostics,
+    /// Compiling for nothing but Linux.
+    nftables_only: bool,
+    user_id: Option<fn(&str) -> Option<u32>>,
     address_groups: BTreeMap<String, ast::AddressGroup>,
     port_groups: BTreeMap<String, ast::PortGroup>,
     signature_groups: BTreeMap<String, ast::SignatureGroup>,
@@ -467,6 +483,7 @@ impl Analyzer {
 
         let schedule = rule.schedule.as_ref().and_then(|s| self.lower_schedule(s));
         let rate_limit = self.lower_rate_limit(rule, action);
+        let users = self.lower_users(rule, direction);
 
         let log = rule
             .log
@@ -555,11 +572,91 @@ impl Analyzer {
                 ebpf_eligible: false,
                 tags: tags.clone(),
                 rate_limit,
+                users: users.clone(),
             };
 
             self.apply_perimeter_upgrade(&mut compiled, profile, rule.span);
             out.push(compiled);
         }
+        out
+    }
+
+    /// Lower `user:`. Whatever is wrong with it is an error: left out, it would
+    /// turn a rule about one user into a rule about everybody.
+    fn lower_users(&mut self, rule: &ast::Rule, direction: Direction) -> Vec<String> {
+        let Some((span, users)) = &rule.users else {
+            return Vec::new();
+        };
+        let id = rule.id.as_ref().map_or("?", |i| i.value.as_str());
+        if users.is_empty() {
+            self.err(
+                codes::EMPTY_SELECTOR,
+                *span,
+                format!("rule `{id}`: `user:` names nobody"),
+            );
+        }
+        if direction != Direction::Outbound {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::USER_NOT_AVAILABLE,
+                    *span,
+                    format!("rule `{id}`: `user:` works only together with `direction: outbound`"),
+                )
+                .with_help(
+                    "a packet that arrives belongs to nobody yet; use `destination: ports:` \
+                     to say which program may be reached",
+                ),
+            );
+        }
+        if !self.nftables_only {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::USER_NOT_AVAILABLE,
+                    *span,
+                    format!("rule `{id}`: only nftables on Linux can enforce `user:`"),
+                )
+                .with_help(
+                    "load it with `ufw-nft apply`; to check it here, use `--platform linux`. \
+                     Without its user the rule would apply to everybody, so it is refused",
+                ),
+            );
+        }
+        let mut out: Vec<String> = Vec::new();
+        for u in users {
+            let ok = u.value.len() <= 64
+                && !u.value.is_empty()
+                && u.value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '$'));
+            if !ok {
+                self.err(
+                    codes::BAD_LITERAL,
+                    u.span,
+                    format!("rule `{id}`: `{}` is not a user name", u.value),
+                );
+                continue;
+            }
+            let number = u.value.parse::<u32>().ok();
+            let known = match (number, self.user_id) {
+                (Some(n), _) => n.to_string(),
+                (None, None) => u.value.clone(),
+                (None, Some(look_up)) => match look_up(&u.value) {
+                    Some(n) => n.to_string(),
+                    None => {
+                        self.err(
+                            codes::UNRESOLVED_REFERENCE,
+                            u.span,
+                            format!("rule `{id}`: there is no user `{}` on this host", u.value),
+                        );
+                        continue;
+                    }
+                },
+            };
+            if !out.contains(&known) {
+                out.push(known);
+            }
+        }
+        out.sort();
         out
     }
 
@@ -1731,6 +1828,48 @@ mod tests {
     #[test]
     fn missing_version_is_an_error() {
         assert!(diags_of("rules:\n  - id: a\n    action: allow\n").has_code(codes::MISSING_FIELD));
+    }
+
+    /// Left out, the condition would turn a rule about one user into a rule about
+    /// everybody, so whatever cannot enforce it must not get the policy.
+    #[test]
+    fn a_user_rule_is_for_outbound_nftables_rules_only() {
+        let text = |direction: &str, user: &str| {
+            format!(
+                "{BASE}rules:\n  - id: a\n    action: allow\n    direction: {direction}\n    \
+                 user: {user}\n"
+            )
+        };
+        let compile = |text: &str, platforms: &[Platform]| {
+            let (tokens, _) = crate::lexer::tokenize(text);
+            let (doc, _) = crate::parser::parse(&tokens);
+            analyze_for(&doc, "t", platforms, None)
+        };
+        let codes_of = |o: &Outcome<CompiledPolicy>| -> Vec<&'static str> {
+            let errors = o
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == crate::error::Severity::Error);
+            errors.map(|d| d.code).collect()
+        };
+        let ok = compile(
+            &text("outbound", "[postgres, 33, postgres]"),
+            &[Platform::Linux],
+        );
+        assert_eq!(codes_of(&ok), [] as [&str; 0]);
+        assert_eq!(ok.value.unwrap().rules[0].users, ["33", "postgres"]);
+
+        let not_here = [codes::USER_NOT_AVAILABLE];
+        for platforms in [&Platform::ALL[..], &[Platform::Windows], &[Platform::MacOS]] {
+            let o = compile(&text("outbound", "[postgres]"), platforms);
+            assert_eq!(codes_of(&o), not_here, "{platforms:?}");
+        }
+        for direction in ["inbound", "any"] {
+            let o = compile(&text(direction, "[postgres]"), &[Platform::Linux]);
+            assert_eq!(codes_of(&o), not_here, "{direction}");
+        }
+        let odd = compile(&text("outbound", "['a\" drop']"), &[Platform::Linux]);
+        assert_eq!(codes_of(&odd), [codes::BAD_LITERAL]);
     }
 
     #[test]

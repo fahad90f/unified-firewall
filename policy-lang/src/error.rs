@@ -161,6 +161,8 @@ pub mod codes {
     pub const RULE_ID_COLLISION: &str = "E0210";
     pub const CYCLIC_REFERENCE: &str = "E0211";
     pub const BAD_TIME_RANGE: &str = "E0212";
+    /// `user:` somewhere that cannot tell users apart.
+    pub const USER_NOT_AVAILABLE: &str = "E0213";
 
     // Warnings
     pub const UNREACHABLE_RULE: &str = "W0300";

@@ -36,6 +36,7 @@
 mod dashboard;
 mod host_report;
 mod knock;
+mod learn;
 mod license;
 mod outgoing;
 mod ssh_guard;
@@ -78,6 +79,7 @@ fn main() -> ExitCode {
         Some("render") => cmd_render(rest),
         Some("dashboard") => cmd_dashboard(rest),
         Some("knock") => cmd_knock(rest),
+        Some("learn") => learn::cmd_learn(rest),
         Some("license") => license::cmd_license(rest),
         Some("-h") | Some("--help") | None => {
             print_usage();
@@ -128,6 +130,9 @@ USAGE:
                                           --tls-client-ca is mapped to an RBAC role by its SHA-256
                                           fingerprint (console-auth.json). Needs a --features tls build.
     ufw-nft knock  <port> <k1> <k2>…      Hide a port behind a knock sequence (off | status)
+    ufw-nft learn  start|show|propose|stop
+                                          Note which user connects where, and propose outbound rules
+                                          per user from it. Blocks nothing and loads no rule.
     ufw-nft license activate <KEY>        Activate this machine (node-locked, one key one machine)
     ufw-nft license status [--refresh]    Show the license state (and re-check online with --refresh)
     ufw-nft license check                 Re-validate online. A lapsed key blocks changes; loaded
@@ -952,6 +957,7 @@ fn compile_with(
     ));
     let opts = CompileOptions {
         local,
+        user_id: Some(outgoing::user_id),
         platforms: vec![Platform::Linux],
         // The equivalence verifier compares three backends; enforcing on one
         // host does not need it, and skipping it keeps `apply` snappy.

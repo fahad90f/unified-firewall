@@ -47,4 +47,48 @@ version: 1
 #     protocol: tcp
 #     destination:
 #       ports: [22]
+#     user: [root]        # who runs the deploy; without this line, every program
 # END git ---------------------------------------------------------------------
+
+# --- What each program may reach ----------------------------------------------
+#
+# web_server_behind_proxy lets every program on this server connect to any address
+# on port 443. A hacked application could send the database out that way. If each
+# application runs as a user of its own, these rules give each what it needs.
+#
+# To find out what that is, let the server tell you. It notes who connects where,
+# blocks nothing, and then prints rules like the ones below:
+#
+#   sudo firewall learn start          (a few days later:)
+#   sudo firewall learn propose
+#
+# `user:` works for outgoing connections only. Programs on this server still reach
+# each other (that is decided at priority 11), and answers to a connection that
+# somebody else opened always go out. A program that runs as root can remove any
+# rule, so nothing here holds it back.
+#
+# BEGIN users -----------------------------------------------------------------
+#   - id: database-talks-to-nobody
+#     priority: 100
+#     layer: packet
+#     direction: outbound
+#     action: deny
+#     user: [postgres]
+#
+#   - id: site-https
+#     priority: 100
+#     layer: packet
+#     direction: outbound
+#     action: allow
+#     protocol: tcp
+#     destination:
+#       ports: [443]
+#     user: [mysite]
+#
+#   - id: site-nothing-else
+#     priority: 110
+#     layer: packet
+#     direction: outbound
+#     action: deny
+#     user: [mysite]
+# END users -------------------------------------------------------------------

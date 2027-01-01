@@ -79,6 +79,10 @@ pub struct CompileOptions {
     pub deny_warnings: bool,
     /// Rules and groups of the one host this is compiled for. See [`LocalRules`].
     pub local: Option<LocalRules>,
+    /// Turns the name in a `user:` into the number the kernel compares. `None`
+    /// keeps names as they are, for a policy that is not compiled on the host it
+    /// is for.
+    pub user_id: Option<fn(&str) -> Option<u32>>,
 }
 
 /// What an operator adds to a shipped policy for one host, kept in a file of its
@@ -102,6 +106,7 @@ impl Default for CompileOptions {
             verify_equivalence: true,
             deny_warnings: false,
             local: None,
+            user_id: None,
         }
     }
 }
@@ -257,7 +262,7 @@ pub fn compile_with_loader(
     }
 
     // --- semantic analysis ------------------------------------------------
-    let outcome = semantic::analyze(&doc, name);
+    let outcome = semantic::analyze_for(&doc, name, &opts.platforms, opts.user_id);
     for mut d in outcome.diagnostics {
         // Only what came from the local file has no place in this one.
         if let Some(local) = opts.local.as_ref().filter(|_| d.span == Span::default()) {
