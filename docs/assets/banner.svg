@@ -39,7 +39,7 @@
   <!-- Wordmark + thesis (always legible; no entrance-hide) -->
   <text class="title" x="66" y="96" font-size="50">UNIFIED FIREWALL</text>
   <text class="tag"   x="68" y="134" font-size="20">one policy file  →  three kernels  →  <tspan class="accent">the same verdict</tspan></text>
-  <text class="sub"   x="68" y="164" font-size="14.5">2006-scenario equivalence verified at build time · zero runtime dependencies · 1344 tests</text>
+  <text class="sub"   x="68" y="164" font-size="14.5">2006-scenario equivalence verified at build time · zero runtime dependencies · 1345 tests</text>
 
   <!-- Platform chips -->
   <g transform="translate(820,58)" font-size="16">

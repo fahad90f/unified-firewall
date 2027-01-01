@@ -300,6 +300,14 @@ CHANGELOG_DATE="$(date -uR -d "$RELEASE_DATE" 2>/dev/null || echo 'Sat, 22 Aug 2
 cat > "$STAGE/usr/share/doc/unified-firewall/changelog.Debian" <<CHG
 unified-firewall ($VERSION) unstable; urgency=medium
 
+  * The daemon no longer reports every five minutes that the enforced policy
+    differs from the one on disk. It compared the two with their revision
+    number, which only the enforced one has, so it said so on every host.
+
+ -- Unified Firewall <support@unifiedfirewall.dev>  $CHANGELOG_DATE
+
+unified-firewall (0.2.1) unstable; urgency=medium
+
   * Alerts are sent while somebody is logged in over SSH. Until now none was,
     because the look that runs every minute waited for that login to end.
   * Blocking an address in the console no longer hangs during such a login.
