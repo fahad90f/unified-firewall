@@ -54,3 +54,20 @@ inspect_kilobytes = 64
 # "pass"   pass it on and report it
 # "refuse" answer it with 413 or 415. Only in mode "block"; in "log" it is reported.
 # uninspected_forms = "pass"
+
+# How often one visitor may ask for a path, with everything below it: at most this
+# many requests at once, and as many again in this many seconds. Empty is no limit.
+# "POST /login 10/60" lets 10 attempts through and then one every 6 seconds; the
+# rest gets 429 from the WAF and does not reach the application. Without POST it
+# counts every kind of request, "/ 600/60" counts the whole site.
+# Like everything here, it only reports in mode "log".
+# An office or a mobile network can be one visitor, so be generous. Somebody with
+# many addresses can still try from each of them.
+# rate_limits = ["POST /login 10/60"]
+rate_limits = []
+
+# Refuse everything from a visitor for some minutes after this many attacks within
+# 10 minutes. 0 is never. First make sure that your own forms are not taken for
+# attacks.
+block_visitor_after_attacks = 0
+block_visitor_minutes = 10

@@ -22,6 +22,7 @@ pub mod telemetry;
 pub mod tls;
 pub mod unpack;
 pub mod waf;
+pub mod waf_limits;
 pub mod waf_proxy;
 pub mod waf_text;
 pub mod watchdog;

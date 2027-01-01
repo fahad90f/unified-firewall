@@ -127,6 +127,14 @@ ranges])` handles that, and a fixed number of hops has to be one higher.
   passed on and reported, or refused with 413 if you set
   `uninspected_forms = "refuse"`. The same goes for one that cannot be read, with
   415. File uploads are not affected.
+- It can limit how often one visitor may ask for a path, and refuse a visitor for
+  some minutes after repeated attacks: `rate_limits` and
+  `block_visitor_after_attacks` in `waf.toml`, both off. The visitor is the address
+  found as described above, for IPv6 the whole /64. The answer is a 429 or a 403
+  from the WAF. Nothing goes into the firewall's rules, because there the address
+  would be Cloudflare's or Caddy's. A request that does not say which visitor it is
+  from is not counted, since that limit would be one for everybody. Attempts from
+  many addresses at once are not recognised as one attack.
 - 1024 connections at the same time, 10 seconds for the headers. Both can be
   changed in `waf.toml`.
 

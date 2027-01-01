@@ -24,6 +24,7 @@ use crate::duplex::{self, is_timeout, Line, ReadHalf, WriteHalf};
 use crate::http1::{self, BodyReader, Buffered, Framing, Header, Refusal, Request, Response};
 use crate::tls::MaybeTls;
 use crate::waf::{WafEngine, WafHit};
+use crate::waf_limits::{self, Limits};
 use crate::waf_text::{Packaging, Unseen};
 
 /// An idle connection is closed only after the web server would have closed it,
@@ -53,6 +54,8 @@ pub struct Config {
     pub inspect_form_bytes: usize,
     /// Refuse a form or JSON that cannot be inspected completely.
     pub refuse_uninspected: bool,
+    /// How much one visitor may ask for.
+    pub limits: waf_limits::Settings,
     pub max_connections: usize,
     pub header_timeout: Duration,
     /// Whether clients reach us over TLS.
@@ -110,6 +113,10 @@ pub struct Counters {
     pub blocked: AtomicU64,
     /// Forms and JSON that were too long or unreadable, refused or not.
     pub uninspected: AtomicU64,
+    /// Requests over a limit of their visitor, refused or not.
+    pub limited: AtomicU64,
+    /// Visitors blocked for a while after repeated attacks, in reality or not.
+    pub visitors_blocked: AtomicU64,
     /// Requests refused because they were not proper HTTP.
     pub refused: AtomicU64,
     /// When a request last came from another machine.
@@ -120,8 +127,19 @@ pub struct Proxy {
     config: Config,
     engine: WafEngine,
     pub counters: Counters,
+    limits: Limits,
+    /// Whether the log has said that visitors cannot be told apart.
+    told_nameless: AtomicBool,
     open: AtomicUsize,
     log: Mutex<LogBudget>,
+}
+
+/// Who a request is from.
+#[derive(Clone, Copy)]
+struct Visitor {
+    ip: IpAddr,
+    /// Whether that is a visitor, and not merely the last proxy we know of.
+    named: bool,
 }
 
 /// What becomes of the client's connection after a request.
@@ -135,6 +153,8 @@ type Client = Buffered<ReadHalf>;
 impl Proxy {
     pub fn new(config: Config, engine: WafEngine) -> Self {
         Proxy {
+            limits: Limits::new(config.limits.clone(), config.block),
+            told_nameless: AtomicBool::new(false),
             config,
             engine,
             counters: Counters::default(),
@@ -246,10 +266,14 @@ impl Proxy {
     ) -> Next {
         let visitor = self.visitor(peer, &request.headers);
         self.counters.requests.fetch_add(1, Ordering::Relaxed);
-        if !visitor.is_loopback() {
+        if !visitor.ip.is_loopback() {
             self.counters
                 .last_visitor_at
                 .store(now_unix(), Ordering::Relaxed);
+        }
+        if let Some(answer) = self.over_limit(visitor, request) {
+            let _ = writer.write_all(&answer);
+            return Next::Close;
         }
 
         if http1::has_token(&request.headers, "expect", "100-continue")
@@ -267,7 +291,7 @@ impl Proxy {
         let start = match self.first_part(client, &mut body, limit) {
             Ok(b) => b,
             Err(refusal) => {
-                self.refuse(writer, visitor, refusal);
+                self.refuse(writer, visitor.ip, refusal);
                 return Next::Close;
             }
         };
@@ -296,7 +320,7 @@ impl Proxy {
             Framing::Chunked if complete => Framing::Length(start.len() as u64),
             f => f,
         };
-        let head = self.head_for_application(request, framing, peer, visitor);
+        let head = self.head_for_application(request, framing, peer, visitor.ip);
         let up = match self.connect() {
             Ok(up) => up,
             Err(e) => {
@@ -413,10 +437,63 @@ impl Proxy {
         Some(out)
     }
 
+    /// Count a request of this visitor. Returns the answer if it is one too many.
+    fn over_limit(&self, visitor: Visitor, request: &Request) -> Option<Vec<u8>> {
+        if !self.limits.is_on() {
+            return None;
+        }
+        if !visitor.named {
+            // It could be from anybody, and a limit for everybody together would be
+            // a way to close the site.
+            if !self.told_nameless.swap(true, Ordering::Relaxed) {
+                self.say(format!(
+                    "ufw-waf: a request through {} does not say which visitor it is from. The \
+                     limits for visitors do not apply to such requests.",
+                    visitor.ip
+                ));
+            }
+            return None;
+        }
+        let over = self
+            .limits
+            .ask(visitor.ip, &request.method, &request.target)?;
+        let block = self.config.block;
+        if over.status == 429 {
+            self.counters.limited.fetch_add(1, Ordering::Relaxed);
+        }
+        if over.is_news {
+            let did = if block { "refused" } else { "would refuse" };
+            self.report(did, visitor.ip, request, &over.why);
+        }
+        if !block {
+            return None;
+        }
+        let text = format!("{{\"blocked\":true,\"reason\":\"{}\"}}", over.why);
+        let wait = format!("Retry-After: {}\r\n", over.retry_after);
+        Some(answer_with(over.status, "application/json", &wait, &text))
+    }
+
+    fn count_attack(&self, visitor: Visitor) {
+        if !visitor.named {
+            return;
+        }
+        if let Some(how) = self.limits.attacked(visitor.ip) {
+            self.counters
+                .visitors_blocked
+                .fetch_add(1, Ordering::Relaxed);
+            let did = if self.config.block {
+                "blocked"
+            } else {
+                "would block"
+            };
+            self.say(format!("ufw-waf: {did} {} {how}", visitor.ip));
+        }
+    }
+
     /// Count and report what was found. Returns the answer if that is a refusal.
     fn verdict(
         &self,
-        visitor: IpAddr,
+        visitor: Visitor,
         request: &Request,
         hit: Option<WafHit>,
         unseen: Option<Unseen>,
@@ -431,7 +508,8 @@ impl Proxy {
                 hit.severity.as_str(),
                 hit.place
             );
-            self.report(did, visitor, request, &what);
+            self.report(did, visitor.ip, request, &what);
+            self.count_attack(visitor);
             if !block {
                 return None;
             }
@@ -458,7 +536,7 @@ impl Proxy {
             (true, false) => "would refuse",
             _ => "passed without being inspected completely",
         };
-        self.report(did, visitor, request, &why);
+        self.report(did, visitor.ip, request, &why);
         if !(refuse && block) {
             return None;
         }
@@ -471,10 +549,16 @@ impl Proxy {
     /// address *it* saw, starting with the nearest; the first answer that is not
     /// a trusted proxy itself is the visitor. What stands before that in the
     /// list was written by the visitor and proves nothing.
-    fn visitor(&self, peer: IpAddr, headers: &[Header]) -> IpAddr {
+    fn visitor(&self, peer: IpAddr, headers: &[Header]) -> Visitor {
         let trusted = |ip: &IpAddr| self.config.trusted_proxies.iter().any(|c| c.contains(*ip));
+        // A request from this machine names nobody, even if nothing is trusted.
+        let known = |ip: IpAddr| Visitor {
+            ip,
+            named: !ip.is_loopback(),
+        };
+        let nameless = |ip: IpAddr| Visitor { ip, named: false };
         if !trusted(&peer) {
-            return peer;
+            return known(peer);
         }
         let list: Vec<&[u8]> = http1::values(headers, "x-forwarded-for")
             .flat_map(|v| v.split(|b| *b == b','))
@@ -482,19 +566,19 @@ impl Proxy {
         let mut nearest = peer;
         for hop in list.iter().rev() {
             let Some(ip) = address(hop) else {
-                return nearest;
+                return nameless(nearest);
             };
             nearest = ip;
             if !trusted(&ip) {
-                return ip;
+                return known(ip);
             }
         }
         // Only trusted proxies all the way. Cloudflare, being the outermost,
         // names the visitor in a header of its own.
         let mut named = http1::values(headers, "cf-connecting-ip");
         match (named.next().and_then(address), named.next()) {
-            (Some(ip), None) => ip,
-            _ => nearest,
+            (Some(ip), None) => known(ip),
+            _ => nameless(nearest),
         }
     }
 
@@ -989,6 +1073,11 @@ fn head_for_client(r: &Response, framing: Framing, request: &Request, keep: bool
 
 /// An answer of our own. The connection ends after it.
 fn answer(status: u16, kind: &str, text: &str) -> Vec<u8> {
+    answer_with(status, kind, "", text)
+}
+
+/// `headers` are whole lines.
+fn answer_with(status: u16, kind: &str, headers: &str, text: &str) -> Vec<u8> {
     let reason = match status {
         400 => "Bad Request",
         403 => "Forbidden",
@@ -996,6 +1085,7 @@ fn answer(status: u16, kind: &str, text: &str) -> Vec<u8> {
         408 => "Request Timeout",
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
         502 => "Bad Gateway",
@@ -1006,7 +1096,7 @@ fn answer(status: u16, kind: &str, text: &str) -> Vec<u8> {
     };
     format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
-         Connection: close\r\n\r\n{text}",
+         {headers}Connection: close\r\n\r\n{text}",
         text.len()
     )
     .into_bytes()

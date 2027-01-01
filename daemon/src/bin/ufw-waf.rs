@@ -30,6 +30,7 @@ use ufw_daemon::signatures::{load_dir, Severity};
 use ufw_daemon::telemetry::{atomic_write, WAF_STATUS_PATH};
 use ufw_daemon::tls::{MaybeTls, TlsAcceptor, TlsConfig};
 use ufw_daemon::waf::WafEngine;
+use ufw_daemon::waf_limits::{self, Limit};
 use ufw_daemon::waf_proxy::{now_unix, Config, Exception, Proxy};
 use ufw_shared::policy_types::Cidr;
 
@@ -58,6 +59,11 @@ fn write_status(path: &str, proxy: &Proxy, block: bool, signatures: usize) -> st
     w.u64_field("flagged", c.flagged.load(Ordering::Relaxed));
     w.u64_field("blocked", c.blocked.load(Ordering::Relaxed));
     w.u64_field("uninspected", c.uninspected.load(Ordering::Relaxed));
+    w.u64_field("limited", c.limited.load(Ordering::Relaxed));
+    w.u64_field(
+        "visitors_blocked",
+        c.visitors_blocked.load(Ordering::Relaxed),
+    );
     w.u64_field("refused", c.refused.load(Ordering::Relaxed));
     w.u64_field("last_visitor_at", c.last_visitor_at.load(Ordering::Relaxed));
     w.end_object();
@@ -191,7 +197,8 @@ OPTIONS (they win over the configuration file):
 
 ONLY IN THE FILE:
     trusted_proxies, exceptions, max_connections, header_timeout_seconds,
-    inspect_kilobytes, inspect_form_kilobytes, uninspected_forms, status_file
+    inspect_kilobytes, inspect_form_kilobytes, uninspected_forms, rate_limits,
+    block_visitor_after_attacks, block_visitor_minutes, status_file
 ";
 
 const FLAGS: &[&str] = &[
@@ -219,6 +226,9 @@ const KEYS: &[&str] = &[
     "inspect_kilobytes",
     "inspect_form_kilobytes",
     "uninspected_forms",
+    "rate_limits",
+    "block_visitor_after_attacks",
+    "block_visitor_minutes",
     "status_file",
 ];
 
@@ -350,6 +360,14 @@ fn from_settings(
             inspect_form_bytes: number("inspect_form_kilobytes", inspect, 4..=8192)? as usize
                 * 1024,
             refuse_uninspected,
+            limits: waf_limits::Settings {
+                rates: list("rate_limits")?
+                    .iter()
+                    .map(|s| Limit::parse(s))
+                    .collect::<Result<_, _>>()?,
+                after: number("block_visitor_after_attacks", 0, 0..=1000)? as u32,
+                block_for: Duration::from_secs(60 * number("block_visitor_minutes", 10, 1..=1440)?),
+            },
             max_connections: number("max_connections", 1024, 1..=100_000)? as usize,
             header_timeout: Duration::from_secs(number("header_timeout_seconds", 10, 1..=300)?),
             tls: tls.is_some(),
@@ -387,6 +405,8 @@ mod tests {
             "exceptions = [\"/a/../b\"]",
             "max_connections = 0",
             "uninspected_forms = \"block\"",
+            "rate_limits = [\"/login\"]",
+            "block_visitor_minutes = 0",
         ] {
             assert!(read(bad).is_err(), "{bad}");
         }
@@ -398,6 +418,7 @@ mod tests {
         let file = read_config(Path::new(path)).unwrap();
         let o = from_settings(&Default::default(), &file).unwrap();
         assert!(!o.proxy.block);
+        assert!(o.proxy.limits.rates.is_empty() && o.proxy.limits.after == 0);
         assert!(o.listen.starts_with("127.0.0.1:"), "{}", o.listen);
         // Cloudflare's ranges are the ones on the never-block list.
         let ranges = std::fs::read_to_string(concat!(
