@@ -20,11 +20,17 @@
 #
 # Before you apply it:
 #
-#   * SSH on another port, or through a VPN? Change `ssh` below. `apply` checks
-#     the logins that are open right now and refuses to cut one off, and it runs
-#     this policy on trial until you type `ufw-nft confirm`.
+#   * Put what only your server needs in /etc/unified-firewall/local-rules.yaml,
+#     not in this file: an upgrade may bring a new version of this one.
+#   * SSH on another port? Set the group `ssh` there. `apply` checks the logins
+#     that are open right now and refuses to cut one off, and it runs this policy
+#     on trial until you type `ufw-nft confirm`.
+#   * Do deploys fetch the code with git over SSH (git@github.com)? This policy
+#     stops that. `ufw-nft check <this file> --git-in /srv` tells you, and the
+#     rule for it is ready in local-rules.yaml.
 #   * Does the site send mail, or talk to a database on another host? Add an
-#     outbound rule for it, or it will be dropped.
+#     outbound rule for it, or it will be dropped. `check` lists the connections
+#     that are open right now and would be stopped.
 #   * A visitor who bypasses Cloudflare is dropped, and so is an uptime check
 #     that connects to the server's own address.
 #   * Another firewall on the host (the distribution's ufw, fail2ban, Docker)

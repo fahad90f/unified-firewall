@@ -23,6 +23,45 @@ which nftables cannot check, so loading them would cut the server off.
 | [`web_server.yaml`](web_server.yaml) | A public HTTP/HTTPS server | Open service ports that stay **inspectable**, identity-gated egress, and an inbound IPS on the exposed listener |
 | [`database_server.yaml`](database_server.yaml) | A data-tier host | **Source-scoped** inbound (only the app tier may connect) and near-zero egress — segmentation as the primary control |
 
+## What only your server needs
+
+Goes in `/etc/unified-firewall/local-rules.yaml`, not in the files here. Its rules
+are added to every policy that `firewall apply` loads, a group in it replaces the
+policy's group of the same name, and an upgrade never changes it. The example to
+start from is a server whose deploys fetch the code with git over SSH, which
+`web_server_behind_proxy.yaml` stops:
+
+```yaml
+version: 1
+
+port_groups:
+  ssh: [2222]          # only if your SSH is not on port 22
+
+rules:
+  - id: allow-git-over-ssh
+    description: "Deploys fetch the code from here"
+    priority: 230
+    layer: packet
+    direction: outbound
+    action: allow
+    protocol: tcp
+    destination:
+      ports: [22]
+```
+
+To find out what your server needs, before anything is loaded:
+
+```sh
+sudo firewall check web_server_behind_proxy --git-in /srv --git-in /home
+```
+
+It lists the connections that are open now and that the policy would stop the next
+time, and the git repositories in those folders that fetch over SSH. It cannot know
+about a program that is not connected at that moment.
+
+If you edited one of the files here, an upgrade leaves it as it is and puts the new
+version next to it as `<name>.new`.
+
 ## The two mechanisms worth taking away
 
 **`allow-inspect` is how you open a port without going blind on it.** A plain

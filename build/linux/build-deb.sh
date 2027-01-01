@@ -115,6 +115,8 @@ chmod 0644 "$KSRC/dkms.conf"
 # Reference policies + signatures (package-managed, read-only).
 cp -R "$ROOT/policies" "$STAGE/usr/share/unified-firewall/policies"
 cp -R "$ROOT/sig-rules" "$STAGE/usr/share/unified-firewall/sig-rules"
+install -m 0644 "$ROOT/build/linux/place-files.sh" "$ROOT/build/linux/shipped-before.sha256" \
+    "$ROOT/build/linux/local-rules.yaml" "$STAGE/usr/share/unified-firewall/"
 
 # Monitor-mode daemon config as a conffile.
 cat > "$STAGE/etc/unified-firewall/daemon.toml" <<'CONF'
@@ -302,6 +304,9 @@ anywhere, no other port):
                                                        undone after 2 minutes
                                                        unless you run
         sudo firewall confirm
+    Rules that only this server needs (SSH on another port, deploys that fetch
+    from git over SSH) go in /etc/unified-firewall/local-rules.yaml. An upgrade
+    never changes that file.
     For anything else start from a file in /etc/unified-firewall/policies.
     default_deny lets nothing in, SSH included, until you add your own rules.
 
@@ -371,9 +376,14 @@ install -d -m 0750 /var/lib/unified-firewall
 [ -s "$ETC/console-token" ] || \
     ( umask 077; head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n' > "$ETC/console-token" )
 
-# Seed config trees from the package-managed reference copies if empty.
-[ -z "$(ls -A "$ETC/policies" 2>/dev/null)" ] && cp -R "$SHARE/policies/." "$ETC/policies/" || true
-[ -z "$(ls -A "$ETC/sig-rules" 2>/dev/null)" ] && cp -R "$SHARE/sig-rules/." "$ETC/sig-rules/" || true
+# Shipped policies and signatures. One that the operator has edited stays as it
+# is, and the new version is put next to it, as <name>.new.
+for tree in policies sig-rules; do
+    sh "$SHARE/place-files.sh" "$SHARE/$tree" "$ETC/$tree" \
+        "/var/lib/unified-firewall/shipped-$tree.sha256" "$SHARE/shipped-before.sha256"
+done
+# What only this server needs. The operator's from the first day on.
+[ -e "$ETC/local-rules.yaml" ] || cp "$SHARE/local-rules.yaml" "$ETC/local-rules.yaml"
 [ -f "$ETC/daemon-policy/monitor_baseline.yaml" ] || \
     cp "$SHARE/policies/base/monitor_baseline.yaml" "$ETC/daemon-policy/monitor_baseline.yaml" 2>/dev/null || true
 

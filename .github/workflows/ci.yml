@@ -186,7 +186,7 @@ jobs:
         env:
           UFW_NETNS_REQUIRE: "1"
         run: |
-          sudo -E env "PATH=$PATH" cargo test -p ufw-cli --test host_report_netns --test license_netns
+          sudo -E env "PATH=$PATH" cargo test -p ufw-cli --test host_report_netns --test license_netns --test outgoing_netns
           sudo -E env "PATH=$PATH" cargo test -p ufw-daemon --test shipped_config
       - name: Real-packet enforcement in a throwaway netns
         env:

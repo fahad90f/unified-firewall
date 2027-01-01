@@ -77,6 +77,21 @@ pub struct CompileOptions {
     pub verify_equivalence: bool,
     /// Treat warnings as errors, for CI.
     pub deny_warnings: bool,
+    /// Rules and groups of the one host this is compiled for. See [`LocalRules`].
+    pub local: Option<LocalRules>,
+}
+
+/// What an operator adds to a shipped policy for one host, kept in a file of its
+/// own so that a new version of the policy does not take it away.
+///
+/// Its rules join the policy's and are ordered by `priority:` like any other. A
+/// group it defines *replaces* the policy's group of that name: the SSH port is
+/// a fact about the host, and the policy can only guess it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalRules {
+    /// Where the text is from, for messages.
+    pub name: String,
+    pub text: String,
 }
 
 impl Default for CompileOptions {
@@ -86,6 +101,7 @@ impl Default for CompileOptions {
             platforms: Platform::ALL.to_vec(),
             verify_equivalence: true,
             deny_warnings: false,
+            local: None,
         }
     }
 }
@@ -222,6 +238,9 @@ pub fn compile_with_loader(
     let mut visited = HashSet::new();
     visited.insert(name.to_string());
     resolve_includes(&mut doc, loader, &mut visited, &mut diagnostics, 0);
+    if let Some(local) = &opts.local {
+        merge_local(&mut doc, local, &mut diagnostics);
+    }
 
     // A document the parser could not make sense of cannot be analyzed: the
     // analyzer would report cascading nonsense on top of the real errors.
@@ -239,7 +258,13 @@ pub fn compile_with_loader(
 
     // --- semantic analysis ------------------------------------------------
     let outcome = semantic::analyze(&doc, name);
-    diagnostics.extend(outcome.diagnostics);
+    for mut d in outcome.diagnostics {
+        // Only what came from the local file has no place in this one.
+        if let Some(local) = opts.local.as_ref().filter(|_| d.span == Span::default()) {
+            d.message = format!("in `{}`: {}", local.name, d.message);
+        }
+        diagnostics.push(d);
+    }
     let Some(mut policy) = outcome.value else {
         diagnostics.sort();
         return Compilation {
@@ -399,6 +424,42 @@ fn resolve_includes(
         resolve_includes(&mut included, loader, visited, diagnostics, depth + 1);
         merge_document(doc, included, &target.value, diagnostics, target.span);
     }
+}
+
+fn names<'a>(of: impl Iterator<Item = &'a error::Spanned<String>>) -> HashSet<&'a str> {
+    of.map(|n| n.value.as_str()).collect()
+}
+
+/// Add the host's own rules and groups. See [`LocalRules`].
+fn merge_local(doc: &mut ast::PolicyDocument, local: &LocalRules, diagnostics: &mut Diagnostics) {
+    let (tokens, lex_diags) = lexer::tokenize(&local.text);
+    let (own, parse_diags) = parser::parse(&tokens);
+    for mut d in lex_diags.into_iter().chain(parse_diags) {
+        d.message = format!("in `{}` at line {}: {}", local.name, d.span.line, d.message);
+        d.span = Span::default();
+        diagnostics.push(d);
+    }
+    if let Some(target) = own.includes.first() {
+        diagnostics.push(Diagnostic::error(
+            codes::UNRESOLVED_REFERENCE,
+            Span::default(),
+            format!(
+                "in `{}` at line {}: `include:` works in a policy, not in this file",
+                local.name, target.span.line
+            ),
+        ));
+    }
+    let own_addresses: HashSet<&str> = names(own.address_groups.iter().map(|g| &g.name));
+    let own_ports: HashSet<&str> = names(own.port_groups.iter().map(|g| &g.name));
+    doc.address_groups
+        .retain(|g| !own_addresses.contains(g.name.value.as_str()));
+    doc.port_groups
+        .retain(|g| !own_ports.contains(g.name.value.as_str()));
+    let shared = doc.included_definitions.clone();
+    merge_document(doc, own, &local.name, diagnostics, Span::default());
+    // This file is not a library for many policies: a group in it that nothing
+    // uses is most likely a misspelt one, and gets the usual warning.
+    doc.included_definitions = shared;
 }
 
 /// Merge an included document into the including one.
@@ -750,6 +811,67 @@ rules:
                 b.artifact(platform).unwrap().files,
                 "{platform} artifacts differ between runs"
             );
+        }
+    }
+
+    fn with_local(policy: &str, local: &str) -> Compilation {
+        let opts = CompileOptions {
+            local: Some(LocalRules {
+                name: "local.yaml".into(),
+                text: local.into(),
+            }),
+            ..Default::default()
+        };
+        compile_str("p", policy, &opts)
+    }
+
+    const SSH_ONLY: &str = "version: 1\nmetadata:\n  name: p\ndefaults:\n  action: deny\n\
+        port_groups:\n  ssh: [22]\nrules:\n  - id: ssh\n    layer: packet\n    \
+        direction: inbound\n    action: allow\n    protocol: tcp\n    \
+        destination:\n      ports: ssh\n";
+
+    #[test]
+    fn local_rules_join_the_policy_and_local_groups_replace_its_own() {
+        let c = with_local(
+            SSH_ONLY,
+            "version: 1\nport_groups:\n  ssh: [2222]\nrules:\n  - id: git\n    \
+             layer: packet\n    direction: outbound\n    action: allow\n    protocol: tcp\n    \
+             destination:\n      ports: [22]\n",
+        );
+        assert!(c.is_ok(), "{}", c.render());
+        let p = c.policy.as_ref().unwrap();
+        let port = |name: &str| {
+            let r = p.rules.iter().find(|r| r.name == name).unwrap();
+            r.dest_ports.ranges[0].lo
+        };
+        assert_eq!((port("ssh"), port("git")), (2222, 22));
+        assert_eq!(p.default_action, ufw_shared::policy_types::Decision::Deny);
+    }
+
+    #[test]
+    fn a_mistake_in_the_local_rules_names_that_file() {
+        for (local, needle) in [
+            (
+                "version: 1\nrules:\n  - id x\n",
+                "in `local.yaml` at line 3",
+            ),
+            (
+                "version: 1\nrules:\n  - id: x\n    layer: packet\n    action: alow\n",
+                "in `local.yaml`",
+            ),
+            (
+                "version: 1\ninclude: [more.yaml]\n",
+                "in `local.yaml` at line 2",
+            ),
+        ] {
+            let c = with_local(SSH_ONLY, local);
+            assert!(c.policy.is_none(), "{local}");
+            assert!(c.render().contains(needle), "{local}\n{}", c.render());
+        }
+        // An empty one, or one with nothing but comments, is not a mistake.
+        for local in ["version: 1\n", "# nothing here yet\nversion: 1\n"] {
+            let c = with_local(SSH_ONLY, local);
+            assert!(c.is_ok(), "{}", c.render());
         }
     }
 }

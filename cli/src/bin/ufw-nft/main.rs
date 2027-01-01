@@ -37,6 +37,7 @@ mod dashboard;
 mod host_report;
 mod knock;
 mod license;
+mod outgoing;
 mod ssh_guard;
 mod state;
 
@@ -45,7 +46,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use ufw_policy_lang::compiler::linux::{nft_losses, nft_ruleset, LossEffect, NftLoss, NftMode};
-use ufw_policy_lang::{compile_file, CompileOptions};
+use ufw_policy_lang::error::codes;
+use ufw_policy_lang::{compile_file, CompileOptions, LocalRules};
 use ufw_shared::policy_types::{CompiledPolicy, Decision};
 use ufw_shared::Platform;
 
@@ -107,13 +109,16 @@ USAGE:
                    [--packet-only]        Load it without those rules; prints exactly what is lost
                    [--confirm-within S]   Undo it after S seconds unless `confirm` is run. Always on
                                           (120 s) for a default-deny policy applied over SSH.
+                   [--git-in DIR]         Also look in DIR for git repositories that fetch over SSH,
+                                          and say which of them the policy would cut off. Repeatable.
     ufw-nft trial  <policy.yaml> <secs>   Same as apply --confirm-within <secs>
     ufw-nft confirm                       Keep the policy that is on trial
     ufw-nft boot-apply [fallback.yaml]    Restore the last-applied policy at boot (for systemd)
     ufw-nft status                        Show the loaded ruleset and per-rule counters
     ufw-nft revert                        Remove the ruleset (table inet ufw)
-    ufw-nft check  <policy.yaml>          Compile and validate with nft, loading nothing, and
-                                          show which ports it opens and closes on this host
+    ufw-nft check  <policy.yaml>          Compile and validate with nft, loading nothing, and show
+                                          which ports it opens and closes on this host, and which
+                   [--git-in DIR]         connections of this host it would stop
     ufw-nft render <policy.yaml>          Print the exact ruleset `apply` would load
     ufw-nft dashboard [addr:port]         Serve the live web console (default 127.0.0.1:8787)
                       [--tls-cert F --tls-key F --tls-client-ca F]
@@ -137,25 +142,42 @@ The dashboard shows, live: every rule with its packet counters, every denied
 or alerted packet with the rule and reason that produced it, attack-pattern
 analysis per source, and this host's listening services and connections.
 
-A bare policy name is looked up under {} —
-`apply default_deny` finds base/default_deny.yaml there.",
-        POLICY_DIR
+A bare policy name is looked up under {POLICY_DIR} —
+`apply default_deny` finds base/default_deny.yaml there.
+
+Rules of this one host (its SSH port, where its deploys fetch from) belong in
+{LOCAL_RULES}. They are added to every policy
+loaded here, and no upgrade changes that file."
     );
 }
 
 // --- commands --------------------------------------------------------------
 
-/// `<policy> [--packet-only] [--confirm-within SECS]`.
+/// `<policy> [--packet-only] [--confirm-within SECS] [--git-in DIR]…`.
 struct LoadArgs {
     path: PathBuf,
     mode: NftMode,
     confirm_within: Option<u64>,
+    /// Folders to look in for git repositories that use SSH.
+    git_in: Vec<PathBuf>,
+}
+
+impl LoadArgs {
+    fn report(&self, compiled: &CompiledRuleset) -> Result<String, String> {
+        let git = if self.git_in.is_empty() {
+            None
+        } else {
+            Some(outgoing::git_over_ssh(&self.git_in)?)
+        };
+        Ok(host_report::report(compiled, git.as_ref()))
+    }
 }
 
 fn load_args(args: &[String]) -> Result<LoadArgs, String> {
     let mut name = None;
     let mut mode = NftMode::Exact;
     let mut confirm_within = None;
+    let mut git_in = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -166,6 +188,7 @@ fn load_args(args: &[String]) -> Result<LoadArgs, String> {
                     .ok_or("--confirm-within needs a number of seconds")?;
                 confirm_within = Some(trial_secs(v)?);
             }
+            "--git-in" => git_in.push(it.next().ok_or("--git-in needs a folder")?.into()),
             f if f.starts_with("--") => return Err(format!("unknown flag {f}")),
             _ if name.is_none() => name = Some(a),
             _ => return Err(format!("unexpected argument {a}")),
@@ -175,6 +198,7 @@ fn load_args(args: &[String]) -> Result<LoadArgs, String> {
         path: resolve_policy(name.ok_or("usage: ufw-nft apply <policy.yaml>")?)?,
         mode,
         confirm_within,
+        git_in,
     })
 }
 
@@ -195,7 +219,7 @@ fn cmd_trial(args: &[String]) -> Result<(), String> {
     let secs = args
         .iter()
         .enumerate()
-        .filter(|(_, a)| !a.starts_with("--"))
+        .filter(|(i, a)| !a.starts_with("--") && (*i == 0 || args[i - 1] != "--git-in"))
         .nth(1)
         .map(|(i, _)| i)
         .ok_or("usage: ufw-nft trial <policy.yaml> <secs>")?;
@@ -232,7 +256,7 @@ fn load_policy(args: &LoadArgs) -> Result<(), String> {
     nft_pipe(&compiled.nft, true)
         .map_err(|e| format!("the generated ruleset failed nft's own check: {e}"))?;
 
-    println!("{}", host_report::report(&compiled));
+    println!("{}", args.report(&compiled)?);
 
     let trial = match args.confirm_within {
         None if compiled.restrictive && !sessions.is_empty() => Some(CONFIRM_SECS),
@@ -572,7 +596,13 @@ fn boot_restore(st: &State) -> Result<(), String> {
 }
 
 fn boot_load(path: &Path, mode: NftMode) -> Result<CompiledRuleset, String> {
-    let compiled = compile_ruleset(path, mode)?;
+    // A mistake in the operator's own file must not leave the host without any
+    // rules. Nobody is there to correct it.
+    let compiled = compile_ruleset(path, mode).or_else(|e| {
+        let without = compile_with(path, mode, None)?;
+        eprintln!("  \u{26a0} loading without your own rules from {LOCAL_RULES}: {e}");
+        Ok::<_, String>(without)
+    })?;
     if !compiled.losses.is_empty() {
         eprintln!(
             "  \u{26a0} {} is loaded without these rules:\n{}",
@@ -600,8 +630,9 @@ fn note_unrecorded(e: String) -> Result<(), String> {
 /// Rules nftables cannot express are listed rather than failed on, so that a
 /// policy written for the kernel module can still be checked here.
 fn cmd_check(args: &[String]) -> Result<(), String> {
-    let LoadArgs { path, mode, .. } = load_args(args)?;
-    let compiled = compile_ruleset(&path, mode)?;
+    let args = load_args(args)?;
+    let (path, mode) = (&args.path, args.mode);
+    let compiled = compile_ruleset(path, mode)?;
     nft_pipe(&compiled.nft, true)
         .map_err(|e| format!("the generated ruleset failed nft's own check: {e}"))?;
     if !compiled.losses.is_empty() {
@@ -614,7 +645,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
             describe_losses(&compiled.losses)
         );
     }
-    println!("{}", host_report::report(&compiled));
+    println!("{}", args.report(&compiled)?);
     println!(
         "ok: {} compiles to a ruleset nft accepts ({} would be enforced; nothing was loaded)",
         path.display(),
@@ -821,6 +852,9 @@ fn cmd_revert(args: &[String]) -> Result<(), String> {
 /// Where `make install` / install.sh put the shipped policies.
 const POLICY_DIR: &str = "/etc/unified-firewall/policies";
 
+/// The operator's own rules and groups, added to whichever policy is loaded.
+pub const LOCAL_RULES: &str = "/etc/unified-firewall/local-rules.yaml";
+
 /// Resolve a policy argument: an existing path wins; a bare name is looked up
 /// under the installed policy tree, so `firewall apply default_deny` works
 /// from any directory once the project is installed.
@@ -872,11 +906,46 @@ pub struct CompiledRuleset {
     /// Rule name → the YAML `description:`, the human "why" the dashboard
     /// shows next to a denial.
     pub descriptions: Vec<(String, String)>,
+    /// How much of it comes from [`LOCAL_RULES`]: rules and groups, counted.
+    pub own: usize,
+    /// What the operator should know about that file, such as a group that this
+    /// policy has no use for.
+    pub own_notes: Vec<String>,
 }
 
-/// Compile `path` to its nftables ruleset with per-rule counters added.
+/// Compile `path`, and the operator's own rules with it, to an nftables ruleset
+/// with per-rule counters added.
 fn compile_ruleset(path: &Path, mode: NftMode) -> Result<CompiledRuleset, String> {
+    compile_with(path, mode, local_rules()?)
+}
+
+fn local_rules() -> Result<Option<LocalRules>, String> {
+    match std::fs::read_to_string(LOCAL_RULES) {
+        Ok(text) => Ok(Some(LocalRules {
+            name: LOCAL_RULES.into(),
+            text,
+        })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // Left out without a word, they would be missed at the next deploy.
+        Err(e) => Err(format!("{LOCAL_RULES}: {e}")),
+    }
+}
+
+fn compile_with(
+    path: &Path,
+    mode: NftMode,
+    local: Option<LocalRules>,
+) -> Result<CompiledRuleset, String> {
+    let mut descriptions = rule_descriptions(&std::fs::read_to_string(path).unwrap_or_default());
+    let mut own = 0;
+    if let Some(l) = &local {
+        descriptions.extend(rule_descriptions(&l.text));
+        let (tokens, _) = ufw_policy_lang::lexer::tokenize(&l.text);
+        let (doc, _) = ufw_policy_lang::parser::parse(&tokens);
+        own = doc.rules.len() + doc.port_groups.len() + doc.address_groups.len();
+    }
     let opts = CompileOptions {
+        local,
         platforms: vec![Platform::Linux],
         // The equivalence verifier compares three backends; enforcing on one
         // host does not need it, and skipping it keeps `apply` snappy.
@@ -916,7 +985,14 @@ fn compile_ruleset(path: &Path, mode: NftMode) -> Result<CompiledRuleset, String
         policy_name,
         revision,
         policy_json,
-        descriptions: rule_descriptions(path),
+        descriptions,
+        own,
+        own_notes: comp
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == codes::UNUSED_DEFINITION && d.message.contains(LOCAL_RULES))
+            .map(|d| d.message.clone())
+            .collect(),
     })
 }
 
@@ -924,11 +1000,8 @@ fn compile_ruleset(path: &Path, mode: NftMode) -> Result<CompiledRuleset, String
 /// rules do not carry descriptions — the kernel has no use for prose — but
 /// the dashboard does: it is the author's own words for *why* the rule
 /// exists. Best-effort: a rule from an `include:` file simply has none.
-fn rule_descriptions(path: &Path) -> Vec<(String, String)> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let (tokens, _) = ufw_policy_lang::lexer::tokenize(&text);
+fn rule_descriptions(text: &str) -> Vec<(String, String)> {
+    let (tokens, _) = ufw_policy_lang::lexer::tokenize(text);
     let (doc, _) = ufw_policy_lang::parser::parse(&tokens);
     doc.rules
         .iter()

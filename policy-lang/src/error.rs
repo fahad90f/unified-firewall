@@ -257,10 +257,13 @@ impl Diagnostic {
             self.code,
             self.message
         ));
-        out.push_str(&format!(
-            "  --> {}:{}:{}\n",
-            source.name, self.span.line, self.span.col
-        ));
+        // Line 0: not about any place in this file.
+        if self.span.line > 0 {
+            out.push_str(&format!(
+                "  --> {}:{}:{}\n",
+                source.name, self.span.line, self.span.col
+            ));
+        }
         render_snippet(&mut out, source, self.span, self.label.as_deref());
         for (span, label) in &self.secondary {
             out.push_str(&format!(

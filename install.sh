@@ -176,19 +176,15 @@ install -m 0755 "$HERE/build/linux/firewall.sh"   "$BIN/firewall"
 
 echo "==> installing policies and signatures under $ETC"
 install -d "$POLICY_DST" "$SIG_DST" "$DAEMON_POLICY" "$STATE_DIR"
-# Shipped files are replaced. One that you have edited is kept next to the new
-# one, as <name>.old: your SSH port may be in there.
-replace_tree() {
-    ( cd "$1" && find . -type f ) | while read -r f; do
-        if [ -f "$2/$f" ] && ! cmp -s "$1/$f" "$2/$f"; then
-            cp -p "$2/$f" "$2/$f.old"
-            echo "    ${2}/${f#./} has changed; the earlier one is now ${f##*/}.old"
-        fi
-        install -D -m 0644 "$1/$f" "$2/$f"
-    done
-}
-replace_tree "$HERE/policies" "$POLICY_DST"
-replace_tree "$HERE/sig-rules" "$SIG_DST"
+# A shipped file that you have edited stays as it is, and the new version is put
+# next to it, as <name>.new: your SSH port may be in there.
+for tree in policies sig-rules; do
+    sh "$HERE/build/linux/place-files.sh" "$HERE/$tree" "$ETC/$tree" \
+        "$STATE_DIR/shipped-$tree.sha256" "$HERE/build/linux/shipped-before.sha256"
+done
+# What only this server needs. Yours from the first day on; never written again.
+[ -e "$ETC/local-rules.yaml" ] || \
+    install -m 0644 "$HERE/build/linux/local-rules.yaml" "$ETC/local-rules.yaml"
 # The daemon loads exactly one policy from its own directory (no ambiguity with
 # the full policy tree the CLI browses).
 install -m 0644 "$HERE/policies/base/monitor_baseline.yaml" "$DAEMON_POLICY/monitor_baseline.yaml"

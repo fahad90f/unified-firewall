@@ -15,8 +15,9 @@ use ufw_shared::policy_types::{
 };
 
 use crate::dashboard::services;
+use crate::outgoing::{self, GitRemote};
 use crate::ssh_guard::route_towards;
-use crate::{compile_ruleset, loaded_ruleset, nft_run, state, CompiledRuleset};
+use crate::{compile_ruleset, loaded_ruleset, nft_run, state, CompiledRuleset, LOCAL_RULES};
 
 /// Ordinary public addresses, to stand for "somebody on the internet". The first
 /// that the rules do not single out is used. Nothing is ever sent to them.
@@ -28,8 +29,9 @@ const STRANGERS_V4: [&str; 4] = [
 ];
 const STRANGERS_V6: [&str; 3] = ["2a01:4f8::1", "2600:1406::1", "2a00:1450::1"];
 
-/// The report on loading `new`, ready to print.
-pub fn report(new: &CompiledRuleset) -> String {
+/// The report on loading `new`, ready to print. `git`: see
+/// [`outgoing::git_over_ssh`]; `None` if the operator named no folder.
+pub fn report(new: &CompiledRuleset, git: Option<&BTreeSet<GitRemote>>) -> String {
     let ufw = Ufw::read();
     let after = Rules::of(&new.policy, mode_of(new.packet_only), ufw.as_ref());
     let loaded = loaded_now();
@@ -71,7 +73,14 @@ pub fn report(new: &CompiledRuleset) -> String {
         });
     }
 
-    let mut out = String::from("What this changes on this host:\n\n");
+    let mut out = String::from("What this changes on this host");
+    if new.own > 0 {
+        out.push_str(&format!(",\nwith your own rules from {LOCAL_RULES}"));
+    }
+    out.push_str(":\n\n");
+    for note in &new.own_notes {
+        out.push_str(&format!("  note: {note}\n\n"));
+    }
     if table.len() == 1 {
         out.push_str("  No program here listens for connections from other machines.\n");
     } else {
@@ -94,7 +103,109 @@ pub fn report(new: &CompiledRuleset) -> String {
         after.outgoing(&outside)
     ));
     out.push_str(&advice);
+    out.push_str(&stopped_on_the_way_out(&after, &outside, git));
     out.push_str(&other_firewalls(ufw.as_ref()));
+    out
+}
+
+/// What leaves this host now, or would at the next deploy, and could no longer.
+fn stopped_on_the_way_out(
+    after: &Rules,
+    outside: &Outside,
+    git: Option<&BTreeSet<GitRemote>>,
+) -> String {
+    /// How many to print: a list nobody reads helps nobody.
+    const SHOWN: usize = 15;
+    let goes = |proto, p: &Peer, port| {
+        after
+            .own_says(proto, Direction::Outbound, p, p.here, port)
+            .is_some()
+    };
+    // Where a packet to somebody would leave, asked once per address.
+    let mut ways: BTreeMap<IpAddr, Option<Peer>> = BTreeMap::new();
+    let mut lines: BTreeSet<String> = BTreeSet::new();
+    for c in outgoing::connections() {
+        if ways.len() >= 500 {
+            break;
+        }
+        let way = ways.entry(c.to).or_insert_with(|| Peer::new(c.to));
+        let Some(peer) = way.as_ref() else { continue };
+        let proto = if c.proto == "tcp" {
+            Protocol::Tcp
+        } else {
+            Protocol::Udp
+        };
+        if !goes(proto, peer, c.port) {
+            lines.insert(format!(
+                "    {} (user {})  to  {} port {}/{}\n",
+                c.program, c.user, c.to, c.port, c.proto
+            ));
+        }
+    }
+
+    let mut out = String::new();
+    if !lines.is_empty() {
+        out.push_str(
+            "\n  Open right now, and something this policy would stop the next time it connects:\n",
+        );
+        out.extend(lines.iter().take(SHOWN).map(String::as_str));
+        if lines.len() > SHOWN {
+            out.push_str(&format!("    and {} more\n", lines.len() - SHOWN));
+        }
+    }
+    let to_anyone = |port| {
+        outside
+            .strangers
+            .iter()
+            .any(|p| goes(Protocol::Tcp, p, port))
+    };
+    let blocked: Vec<&GitRemote> = git
+        .into_iter()
+        .flatten()
+        .filter(|r| {
+            let known = outgoing::addresses_of(&r.host);
+            let ways: Vec<Peer> = known.into_iter().filter_map(Peer::new).collect();
+            !if ways.is_empty() {
+                to_anyone(r.port)
+            } else {
+                ways.iter().any(|p| goes(Protocol::Tcp, p, r.port))
+            }
+        })
+        .collect();
+    if !blocked.is_empty() {
+        out.push_str(
+            "\n  Git over SSH, which this policy would stop. A deploy that fetches from there fails:\n",
+        );
+        for r in blocked.iter().take(SHOWN) {
+            out.push_str(&format!(
+                "    {}  {}  (port {})\n",
+                r.folder.display(),
+                r.url,
+                r.port
+            ));
+        }
+        if blocked.len() > SHOWN {
+            out.push_str(&format!("    and {} more\n", blocked.len() - SHOWN));
+        }
+    } else if let Some(all) = git {
+        out.push_str(&match all.len() {
+            0 => "\n  No git repository that uses SSH was found in the folders you named.\n".into(),
+            n => format!(
+                "\n  Git over SSH: {n} found in the folders you named, all still reachable.\n"
+            ),
+        });
+    } else if !outside.strangers.is_empty() && !to_anyone(22) {
+        out.push_str(
+            "\n  Does this server fetch its code with git over SSH (git@...)? This policy would\n  \
+             stop that. To find out, name the folders:  --git-in /srv --git-in /home\n",
+        );
+    }
+    if !lines.is_empty() || !blocked.is_empty() {
+        out.push_str(&format!(
+            "  For what is needed, add a rule to {LOCAL_RULES}\n  \
+             (examples are in it; upgrades never change that file), and check again.\n"
+        ));
+    }
     out
 }
 

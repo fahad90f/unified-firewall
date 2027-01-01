@@ -144,7 +144,7 @@ fn parse_endpoint(s: &str, v6: bool) -> Option<(String, u16)> {
 /// Socket inode → (pid, process name), by walking /proc/*/fd. Needs root to
 /// see other users' processes; without it the tables still render, just
 /// without process names.
-fn socket_owners() -> HashMap<u64, (u32, String)> {
+pub fn socket_owners() -> HashMap<u64, (u32, String)> {
     let mut map = HashMap::new();
     let Ok(proc_dir) = std::fs::read_dir("/proc") else {
         return map;

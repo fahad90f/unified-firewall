@@ -12,7 +12,7 @@
 
 mod attacks;
 mod beacon;
-mod bounded;
+pub mod bounded;
 mod contain;
 mod daemon;
 mod events;

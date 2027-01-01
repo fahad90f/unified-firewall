@@ -146,6 +146,19 @@ opens 80 and 443 to Cloudflare's address ranges only, rate limits SSH per source
 address, and allows outbound DNS, NTP, HTTP and HTTPS. It needs no kernel module.
 Read the comments at the top of the file first: they say what it will block.
 
+Before you load it, ask what it would stop on your server:
+
+```sh
+sudo firewall check web_server_behind_proxy --git-in /srv
+```
+
+That also lists the outgoing connections that are open at that moment and would be
+stopped the next time, and git repositories in the folders you name that fetch over
+SSH, which this policy does not let out. Rules that only your server needs go in
+`/etc/unified-firewall/local-rules.yaml`. They are added to every policy you load,
+and an upgrade never changes that file. The rule for git is ready in it
+(`cli/tests/outgoing_netns.rs`).
+
 Before anything changes, `apply` checks every SSH login that is open at that
 moment and refuses a policy that would cut one off. Over SSH, a default-deny
 policy then runs on trial: without `confirm` in time, the previous rules come

@@ -209,7 +209,7 @@ fn logins_in(table: &str, inodes: &BTreeSet<u64>) -> Vec<Session> {
 }
 
 /// `0100007F:0016` — each 32-bit word of the address in host byte order.
-fn parse_endpoint(s: &str) -> Option<(IpAddr, u16)> {
+pub fn parse_endpoint(s: &str) -> Option<(IpAddr, u16)> {
     let (addr, port) = s.split_once(':')?;
     let port = u16::from_str_radix(port, 16).ok()?;
     let word = |i: usize| {

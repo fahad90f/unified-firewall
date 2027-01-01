@@ -122,13 +122,18 @@ step_reinstall() {
     policy=/etc/unified-firewall/policies/server/web_server_behind_proxy.yaml
     echo "# my change" >> $policy
     echo "# mine" >> /etc/unified-firewall/daemon.toml
+    check "the file for your own rules is there" grep -q '^version: 1' /etc/unified-firewall/local-rules.yaml
+    printf 'port_groups:\n  ssh: [2222]\n' >> /etc/unified-firewall/local-rules.yaml
     token=$(cat /etc/unified-firewall/console-token)
     install_it; is "install.sh again ends with" "$?" 0
     up_and_running
     is "443 from a visitor, still" "$(reach $VISITOR 443)" no
     check "daemon settings are kept" grep -q '^# mine' /etc/unified-firewall/daemon.toml
-    check "the edited policy is kept" grep -q '^# my change' $policy.old
-    says "web_server_behind_proxy.yaml.old"
+    check "the edited policy stays" grep -q '^# my change' $policy
+    check "the new version is next to it" cmp /src/policies/server/web_server_behind_proxy.yaml $policy.new
+    says "web_server_behind_proxy.yaml.new"
+    is "other copies made" "$(find /etc/unified-firewall -name '*.new' -o -name '*.old' | wc -l)" 1
+    check "rules of this server are kept" grep -q '^  ssh: \[2222\]' /etc/unified-firewall/local-rules.yaml
     check "the token is the same" [ "$token" = "$(cat /etc/unified-firewall/console-token)" ]
 }
 
