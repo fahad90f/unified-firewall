@@ -12,11 +12,12 @@
 #   /lib/systemd/system/{firewall-policy,ufw-daemon,ufw-waf,ufw-nft}.service
 #   /lib/systemd/system/ufw-license-check.{service,timer}  (periodic re-check)
 #   /usr/share/unified-firewall/{policies,sig-rules}      (package-managed refs)
-#   /usr/src/unified-firewall-<version>/                  (kernel module source; DKMS)
+#   /usr/src/unified-firewall-<version>/                  (kernel module source; built only on request)
 #   /etc/unified-firewall/daemon.toml                     (monitor-mode conffile)
 #   /etc/unified-firewall/license.conf                    (turns licensing on)
-# postinst seeds /etc, enables the services (monitor mode — observes, does not
-# block) and starts them. Nothing here can lock you out of your own machine.
+# postinst seeds /etc, enables the services and starts them. Without an activated
+# key no rules are loaded, so a fresh install changes no port. tests/container
+# installs, checks and purges the result on a clean Ubuntu.
 set -eu
 
 VERSION="${VERSION:-0.1.2}"
@@ -98,13 +99,9 @@ done
 cp "$ROOT/build/linux/ufw-license-check.timer" "$STAGE/lib/systemd/system/ufw-license-check.timer"
 chmod 0644 "$STAGE/lib/systemd/system/ufw-license-check.timer"
 
-# Kernel module source for DKMS. The package ships the C module source under
-# /usr/src/unified-firewall-<version>/; postinst runs `dkms` to build+install
-# it against the running kernel (and again on kernel upgrades). This is what
-# makes the identity-aware and DPI *enforcement* layers available — without it
-# the package still enforces the L3/L4 packet layer via nftables. The build is
-# best-effort: a host without kernel headers (or on an unsupported kernel) keeps
-# the packet layer and just skips the module.
+# Kernel module source for DKMS, for identity-aware and DPI enforcement. Only the
+# source: it is C code in the kernel that reads untrusted packets, no policy for
+# nftables needs it, and so the operator decides. README.Debian says how.
 KSRC="$STAGE/usr/src/unified-firewall-$VERSION"
 install -d "$KSRC/src" "$KSRC/inc"
 install -m 0644 "$ROOT/kernel/linux/Kbuild" "$ROOT/kernel/linux/Makefile" "$KSRC/"
@@ -123,12 +120,12 @@ cp -R "$ROOT/sig-rules" "$STAGE/usr/share/unified-firewall/sig-rules"
 cat > "$STAGE/etc/unified-firewall/daemon.toml" <<'CONF'
 # Unified Firewall daemon — installed in MONITOR mode: it classifies, logs,
 # detects egress anomalies and publishes telemetry, but does not block until you
-# graduate to enforce. Nothing here can take you off the network.
+# graduate to enforce.
 [daemon]
 mode = "monitor"
-# No ufw kernel module is installed by this package, so the daemon runs in user
-# space. The packet-layer policy still enforces through nftables (ufw-nft);
-# identity/DPI blocking needs the module (a separate DKMS step).
+# This package does not build the kernel module, so the daemon runs in user
+# space. Policies are enforced through nftables (ufw-nft); identity/DPI blocking
+# needs the module (README.Debian).
 require_kernel_module = false
 
 [edge]
@@ -173,8 +170,8 @@ install -m 0644 "$ROOT/build/linux/never-block.conf" "$STAGE/etc/unified-firewal
 install -m 0644 "$ROOT/build/linux/waf.toml" "$STAGE/etc/unified-firewall/waf.toml"
 
 # Licensing config as a conffile. Installing it turns licensing ON: `ufw-nft
-# apply` (enforcement) then requires an activated key on this machine. Monitor
-# mode still runs unlicensed — it observes, it does not block.
+# apply` then requires an activated key on this machine. The daemon and the
+# console run without one; they observe and do not block.
 cp "$ROOT/build/linux/license.conf" "$STAGE/etc/unified-firewall/license.conf"
 chmod 0644 "$STAGE/etc/unified-firewall/license.conf"
 
@@ -287,42 +284,47 @@ cat > "$STAGE/usr/share/doc/unified-firewall/README.Debian" <<'DOC'
 Unified Firewall (Linux packet-layer stack)
 ===========================================
 
-Installed and started in MONITOR mode (observes, does not block). Open the live
+The daemon is started in MONITOR mode (observes, does not block). Open the live
 console at http://127.0.0.1:8787 .
 
-Activation (required before enforcing):
-    This build is licensed. Monitor mode runs unlicensed, but ENFORCEMENT
-    (`firewall apply`) needs an activated key, node-locked to this machine:
+Without an activated key no rules are loaded, and nothing is blocked:
         sudo firewall license activate <YOUR-KEY>
         firewall license status
-    A timer re-checks periodically; if the key expires or is suspended/blocked
-    by the vendor, enforcement is reverted automatically (you drop back to
-    monitor-only). To run ungated, remove /etc/unified-firewall/license.conf .
+    The key is node-locked to this machine, and a timer re-checks it. If it
+    expires or is suspended, the rules that are loaded stay and come back at
+    boot; only changing them is refused until it is renewed. Without licensing:
+    remove /etc/unified-firewall/license.conf .
 
-Enforce the packet policy (safe: denies only never-legitimate protocols):
-    sudo firewall apply default_allow
+Protect a web server behind Cloudflare (80/443 only from Cloudflare, SSH from
+anywhere, no other port):
+        sudo firewall check web_server_behind_proxy    what opens and closes here
+        sudo firewall apply web_server_behind_proxy    over SSH this is a trial,
+                                                       undone after 2 minutes
+                                                       unless you run
+        sudo firewall confirm
+    For anything else start from a file in /etc/unified-firewall/policies.
+    default_deny lets nothing in, SSH included, until you add your own rules.
 
-Go to real deny-by-default once you have catalogued egress:
-    sudo firewall apply default_deny
+Other firewalls:
+    ufw, firewalld, fail2ban and other nftables tables are never changed. A
+    connection needs all of them to let it through: allowing a port here cannot
+    open a port that another firewall drops.
 
-Kernel module (identity-aware + DPI enforcement):
-    The package ships the module source under /usr/src/unified-firewall-VERSION/
-    and DKMS builds it for your kernel at install (and after kernel upgrades). It
-    needs `dkms` and linux-headers-$(uname -r); without them the packet layer
-    still works and the module is simply skipped — build it later with:
+Kernel module (identity-aware + DPI enforcement), off unless you build it:
         sudo apt install dkms linux-headers-$(uname -r)
-        sudo dkms autoinstall
-    Then turn the daemon to blocking with the module:
-        edit /etc/unified-firewall/daemon.toml -> mode = "enforce"
-        and set require_kernel_module = true
-        sudo systemctl restart ufw-daemon
+        sudo dkms install unified-firewall/@VERSION@
+    Then, in /etc/unified-firewall/daemon.toml, set mode = "enforce" and
+    require_kernel_module = true, and: sudo systemctl restart ufw-daemon
 
     Secure Boot: an unsigned out-of-tree module will not load under Secure Boot.
-    Either sign ufw.ko with a MOK you enrol (mokutil --import), or disable Secure
-    Boot. The packet-layer firewall does not need the module or Secure Boot changes.
+    Sign ufw.ko with a MOK you enrol (mokutil --import). The packet-layer firewall
+    does not need the module.
 
 Everything auto-starts on boot. Remove with: apt remove unified-firewall
+(stops the services and removes the rules; apt purge also deletes the settings,
+records and logs).
 DOC
+sed -i "s/@VERSION@/$VERSION/" "$STAGE/usr/share/doc/unified-firewall/README.Debian"
 
 # 3. Control metadata --------------------------------------------------------
 INSTALLED_KB="$(du -ks "$STAGE" | cut -f1)"
@@ -333,7 +335,8 @@ Architecture: $ARCH
 Maintainer: Unified Firewall <support@unifiedfirewall.dev>
 Installed-Size: $INSTALLED_KB
 Depends: nftables, curl
-Recommends: sudo, dkms, linux-headers-amd64 | linux-headers-generic
+Recommends: sudo
+Suggests: dkms, linux-headers-amd64 | linux-headers-generic
 Section: admin
 Priority: optional
 Homepage: https://github.com/fahad90fa/Firewall
@@ -354,7 +357,7 @@ cat > "$STAGE/DEBIAN/conffiles" <<'CONFF'
 /etc/unified-firewall/waf.toml
 CONFF
 
-# postinst: seed /etc, enable + start services (monitor-safe).
+# postinst: seed /etc, say what will change, enable + start services.
 cat > "$STAGE/DEBIAN/postinst" <<'POST'
 #!/bin/sh
 set -e
@@ -374,7 +377,13 @@ install -d -m 0750 /var/lib/unified-firewall
 [ -f "$ETC/daemon-policy/monitor_baseline.yaml" ] || \
     cp "$SHARE/policies/base/monitor_baseline.yaml" "$ETC/daemon-policy/monitor_baseline.yaml" 2>/dev/null || true
 
+inactive() { [ -f "$ETC/license.conf" ] && [ ! -f /var/lib/unified-firewall/license.json ]; }
+
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    if ! inactive && ! nft list table inet ufw >/dev/null 2>&1; then
+        policy="$(sed -n 's/.*"policy_path":"\([^"]*\)".*/\1/p' /var/lib/unified-firewall/ufw-nft-state.json 2>/dev/null || true)"
+        ufw-nft check "${policy:-$ETC/policies/base/monitor_baseline.yaml}" --packet-only || true
+    fi
     systemctl daemon-reload || true
     # Not the WAF: it protects only what a web server sends through it. Your
     # settings are in waf.toml; then `systemctl enable --now ufw-waf`.
@@ -398,39 +407,38 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
             echo "The WAF keeps its earlier settings, because your web server mentions port 8443."
         fi
     fi
-    # Periodic license re-check (reverts enforcement if the key lapses).
+    # Periodic license re-check. A key that lapses never removes loaded rules.
     systemctl enable --now ufw-license-check.timer >/dev/null 2>&1 || \
         echo "note: ufw-license-check.timer did not start — check: journalctl -u ufw-license-check"
-    echo "Unified Firewall is running in MONITOR mode. Console: http://127.0.0.1:8787"
+    if nft list table inet ufw >/dev/null 2>&1; then
+        echo "Unified Firewall is running, and its rules are loaded: sudo firewall status"
+    else
+        echo "Unified Firewall is running, but it blocks nothing yet: no rules are loaded."
+    fi
+    echo "Console: http://127.0.0.1:8787"
     echo "To change something there you need the token: sudo cat $ETC/console-token"
 else
     echo "Unified Firewall installed (no systemd detected — start services manually)."
 fi
 
-# Kernel module (identity-aware + DPI *enforcement*) via DKMS — best-effort.
-# The packet layer works without it; this only adds the ring-0 capabilities.
+# The kernel module is off unless the operator built it (README.Debian). Who did
+# so for an earlier version gets this one, too.
 PKGVER="@PKGVER@"
-if command -v dkms >/dev/null 2>&1; then
-    dkms add -m unified-firewall -v "$PKGVER" >/dev/null 2>&1 || true
-    if dkms build -m unified-firewall -v "$PKGVER" >/dev/null 2>&1 \
-       && dkms install --force -m unified-firewall -v "$PKGVER" >/dev/null 2>&1; then
-        echo "Kernel module built and installed — identity/DPI enforcement is available."
-        echo "  (to use it, set mode=\"enforce\" + require_kernel_module=true in daemon.toml)"
-        if command -v mokutil >/dev/null 2>&1 && mokutil --sb-state 2>/dev/null | grep -qi enabled; then
-            echo "  Secure Boot is ON: the module must be MOK-signed + enrolled before it will load"
-            echo "  — see /usr/share/doc/unified-firewall/README.Debian"
-        fi
+if [ -n "${2:-}" ] && [ "$2" != "$PKGVER" ] && command -v dkms >/dev/null 2>&1 && \
+   dkms status -m unified-firewall -v "$2" 2>/dev/null | grep -q .; then
+    if dkms install --force -m unified-firewall -v "$PKGVER" >/dev/null 2>&1; then
+        dkms remove -m unified-firewall -v "$2" --all >/dev/null 2>&1 || true
     else
-        echo "note: kernel module not built (needs linux-headers-\$(uname -r) and a supported kernel);"
-        echo "      the packet-layer firewall works without it. Build later: sudo dkms autoinstall"
+        echo "note: the kernel module could not be built: sudo dkms install unified-firewall/$PKGVER"
     fi
-else
-    echo "note: dkms not installed — the kernel module (identity/DPI) was not built; the packet layer works."
-    echo "      enable it with: sudo apt install dkms linux-headers-\$(uname -r) && sudo dkms autoinstall"
 fi
 
-echo "Activate this machine (required before enforcing):  sudo firewall license activate <KEY>"
-echo "Then enforce the packet policy:                     sudo firewall apply default_allow"
+if inactive; then
+    echo "Activate this machine first:  sudo firewall license activate <KEY>"
+fi
+echo "To protect a server, see what a policy would change, then apply it on trial:"
+echo "  sudo firewall check web_server_behind_proxy"
+echo "  more: /usr/share/doc/unified-firewall/README.Debian"
 exit 0
 POST
 sed -i "s/@PKGVER@/$VERSION/g" "$STAGE/DEBIAN/postinst"
@@ -449,8 +457,16 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     done
     systemctl daemon-reload || true
 fi
-# Best-effort: drop the nftables table this package loaded.
-command -v nft >/dev/null 2>&1 && nft delete table inet ufw >/dev/null 2>&1 || true
+# The rules, and the record that would bring them back. Only tables of this
+# project: `inet ufw` and `inet ufw_...`.
+if command -v nft >/dev/null 2>&1; then
+    nft list tables 2>/dev/null | while read -r _ family name; do
+        case "$family $name" in
+            "inet ufw" | "inet ufw_"*) nft delete table "$family" "$name" || true ;;
+        esac
+    done
+fi
+rm -f /var/lib/unified-firewall/ufw-nft-state.json /var/lib/unified-firewall/ufw-nft.lock
 # Remove the DKMS module for this version (best-effort).
 PKGVER="@PKGVER@"
 if command -v dkms >/dev/null 2>&1; then
@@ -465,8 +481,9 @@ chmod 0755 "$STAGE/DEBIAN/prerm"
 cat > "$STAGE/DEBIAN/postrm" <<'PRM'
 #!/bin/sh
 set -e
+[ "$1" = "upgrade" ] || rm -rf /run/unified-firewall
 if [ "$1" = "purge" ]; then
-    rm -rf /etc/unified-firewall /var/lib/unified-firewall
+    rm -rf /etc/unified-firewall /var/lib/unified-firewall /var/log/unified-firewall
     rm -f /etc/systemd/system/ufw-waf.service.d/10-earlier-version.conf
     rmdir /etc/systemd/system/ufw-waf.service.d 2>/dev/null || true
 fi

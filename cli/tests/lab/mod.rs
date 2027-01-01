@@ -97,7 +97,15 @@ pub fn lab(script: &str) -> Option<Seen> {
         .arg(repo().join("tests/netns/lab.sh"))
         .arg(probe)
         .arg(&file)
-        .env("NFT", env!("CARGO_BIN_EXE_ufw-nft"))
+        // Whichever of them the crate under test builds.
+        .env(
+            "NFT",
+            option_env!("CARGO_BIN_EXE_ufw-nft").unwrap_or_default(),
+        )
+        .env(
+            "UFWD",
+            option_env!("CARGO_BIN_EXE_ufwd").unwrap_or_default(),
+        )
         .env("POLICIES", repo().join("policies"))
         .env_remove("SSH_CONNECTION")
         .output()

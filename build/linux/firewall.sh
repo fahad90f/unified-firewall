@@ -11,7 +11,8 @@
 #   firewall confirm                keep the policy that is on trial
 #   firewall status                 the loaded ruleset with live counters
 #   firewall revert                 remove everything this tool loaded
-#   firewall check <policy>         validate without loading anything
+#   firewall check <policy>         what it would open and close on this host;
+#                                   loads nothing
 #   firewall license activate KEY   activate this machine (node-locked, monthly)
 #   firewall license status         show license state (--refresh to re-check)
 #

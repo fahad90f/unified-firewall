@@ -29,7 +29,7 @@ mod ports;
 mod rbac;
 mod respond;
 mod ruleset;
-mod services;
+pub mod services;
 mod threatintel;
 mod tls;
 
@@ -691,6 +691,7 @@ fn state_json() -> String {
     w.u64_field("generated_at", state::now_unix());
     w.str_field("host", &hostname());
     w.bool_field("enforced", rs.loaded);
+    w.str_field("notice", &crate::license::warning().unwrap_or_default());
 
     match &st {
         Some(s) => {

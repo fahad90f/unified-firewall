@@ -1,30 +1,30 @@
 [Unit]
-Description=Unified Firewall — license re-check (reverts enforcement if the key has lapsed)
+Description=Unified Firewall — license re-check (changes no rules)
 Documentation=https://github.com/fahad90fa/Firewall
 # Needs the network to reach the license server; binds nothing itself.
 After=network-online.target
 Wants=network-online.target
+# Nothing to check before a key was activated.
+ConditionPathExists=/var/lib/unified-firewall/license.json
 
 [Service]
 Type=oneshot
-# Re-validates the activated key online and caches the verdict. If the vendor
-# has expired, suspended or blocked the key, this reverts `table inet ufw` so the
-# machine stops enforcing — the "revert to unprotected + warn" behaviour. A
-# non-zero exit is the expected signal of a lapse (or a transient network error,
-# which the offline grace window absorbs), so it is not treated as a unit
-# failure by the timer.
+# Re-validates the activated key online and caches the verdict. It never touches
+# a rule: a lapsed key stops changes to the policy, not the policy. A lapse makes
+# this unit fail, so that it shows in `systemctl --failed` and in the log. A
+# server that cannot be reached does not, until the offline grace window is over.
 ExecStart=/usr/local/bin/ufw-nft license check
-SuccessExitStatus=0 1
 
 # --- sandbox ---------------------------------------------------------------
-# Reaches the license server (via curl) and, on a lapse, reverts the nftables
-# policy (CAP_NET_ADMIN). Bounded to that one capability; it shells out to curl,
-# so the process-hiding and syscall-filter directives are left off.
-CapabilityBoundingSet=CAP_NET_ADMIN
-AmbientCapabilities=CAP_NET_ADMIN
+# Reaches the license server (via curl) and writes one file: no capability is
+# needed, and without CAP_NET_ADMIN it could not change a rule if it tried. It
+# shells out to curl, so the process-hiding and syscall-filter directives are
+# left off.
+CapabilityBoundingSet=
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/unified-firewall /run/unified-firewall
+StateDirectory=unified-firewall
+StateDirectoryMode=0750
 ProtectHome=yes
 PrivateTmp=yes
 ProtectClock=yes

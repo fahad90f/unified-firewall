@@ -1,7 +1,8 @@
 [Unit]
 Description=Unified Firewall daemon — classification, logging, egress anomaly, cross-host correlation, fleet plane (monitor mode)
 Documentation=https://github.com/fahad90fa/Firewall
-After=network-online.target
+# After the policy: in enforce mode the daemon looks whether one is loaded.
+After=network-online.target firewall-policy.service
 Wants=network-online.target
 
 [Service]
@@ -23,7 +24,16 @@ AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/log/unified-firewall /var/lib/unified-firewall /run/unified-firewall
+# systemd makes these before it starts the program. Naming a directory that does
+# not exist in ReadWritePaths= keeps the whole unit from starting, and /run is
+# empty after every boot.
+RuntimeDirectory=unified-firewall
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+StateDirectory=unified-firewall
+StateDirectoryMode=0750
+LogsDirectory=unified-firewall
+LogsDirectoryMode=0750
 ProtectHome=yes
 PrivateTmp=yes
 ProtectClock=yes

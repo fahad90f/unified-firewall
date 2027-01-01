@@ -151,8 +151,8 @@ export default function DownloadPage() {
           <Step
             n="04"
             title="Enforce when you're ready"
-            body="Start with default-allow (denies only never-legitimate protocols). Once you've catalogued egress, graduate to deny-by-default. If the license lapses, enforcement reverts automatically and you drop back to monitor-only."
-            cmd={`sudo firewall apply default_allow`}
+            body="First see which ports a policy opens and closes on this machine; nothing is loaded. Then apply it. Over SSH that is a trial, undone after two minutes unless you run: sudo firewall confirm. If the license lapses, your rules stay; only changing them has to wait until it is renewed."
+            cmd={`sudo firewall check web_server_behind_proxy && sudo firewall apply web_server_behind_proxy`}
           />
         </ol>
       </div>
@@ -167,9 +167,10 @@ export default function DownloadPage() {
       <div className="mt-10 grid gap-4 sm:grid-cols-2">
         <InfoCard title="Go to deny-by-default" tone="signal">
           <p className="text-[14px] leading-relaxed text-muted">
-            After your allow rules are in place, switch the whole packet filter to deny-by-default:
+            The shipped default_deny lets nothing in, SSH included. Add your own allow rules to it, look
+            at the result, and only then apply it:
           </p>
-          <Command cmd="sudo firewall apply default_deny" />
+          <Command cmd="sudo firewall check default_deny" />
           <p className="mt-2 text-[13px] text-muted/80">
             Whatever you <span className="text-ink">apply</span> is what reloads automatically on the next boot.
           </p>

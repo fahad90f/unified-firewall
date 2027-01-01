@@ -4,9 +4,16 @@
 //!
 //! A license key activates **one machine** for a fixed period. The firewall
 //! phones home once to activate (binding the key to this machine's fingerprint)
-//! and then re-checks periodically; when the key expires — or an admin suspends
-//! or blocks it — the periodic check **reverts the nftables table and warns**,
-//! so the machine stops enforcing rather than silently keeping stale ones.
+//! and then re-checks periodically.
+//!
+//! # A lapsed licence never takes protection away
+//!
+//! When the key expires, or an admin suspends or blocks it, the rules that are
+//! loaded **stay in force and come back at every boot**. What stops is *change*:
+//! `apply` refuses any other policy until the licence is renewed, and the
+//! command, the log and the console say why. A server that cannot be reached, or
+//! that answers with an error of its own, is not a lapse and changes nothing
+//! until the offline grace window has passed; after that it is treated the same.
 //!
 //! This is a **deterrent, not DRM**. The agent runs as root on the customer's
 //! own machine, the signing secret is symmetric and lives on the server, and a
@@ -431,13 +438,13 @@ pub enum Reason {
 impl Reason {
     fn describe(self) -> &'static str {
         match self {
-            Reason::Blocked => "blocked by the vendor",
-            Reason::Suspended => "suspended by the vendor",
-            Reason::Expired => "expired",
+            Reason::Blocked => "is blocked by the vendor",
+            Reason::Suspended => "is suspended by the vendor",
+            Reason::Expired => "has expired",
             Reason::MovedHardware => {
-                "activated on different hardware (the license file was copied to another machine)"
+                "was activated on different hardware (the license file was copied to another machine)"
             }
-            Reason::Unknown => "in an unknown state",
+            Reason::Unknown => "is not valid here",
         }
     }
 }
@@ -448,7 +455,7 @@ pub enum Validity {
     Valid,
     /// The grace window has elapsed — must confirm online before trusting it.
     NeedsRecheck,
-    /// Definitively not enforcing.
+    /// The key is no longer good.
     Invalid(Reason),
     /// No key has ever been activated on this machine.
     NotActivated,
@@ -653,9 +660,9 @@ fn status(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     if refresh {
-        // Best-effort online re-check; ignore network errors for a status read.
-        if let Err(e) = check() {
-            eprintln!("  note: online re-check failed: {e}");
+        match ask_server() {
+            Ok(Answer::Nothing(e)) | Err(e) => eprintln!("  note: online re-check failed: {e}"),
+            Ok(_) => {}
         }
     }
     let store = trusted_store(load_store());
@@ -697,9 +704,16 @@ fn status(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// The periodic heartbeat (run by a systemd timer). Re-validates online, caches
-/// the verdict, and — on a definitive lapse — reverts enforcement and warns.
-fn check() -> Result<(), String> {
+/// What came of asking the server about this machine's key.
+enum Answer {
+    Good(Store),
+    Lapsed,
+    /// Not reached, or it had a problem of its own. Says nothing about the key.
+    Nothing(String),
+}
+
+/// Ask the server, and remember the answer if there was one.
+fn ask_server() -> Result<Answer, String> {
     let cfg = load_config()?;
     let store = load_store()
         .ok_or("no activated key on this machine (run: ufw-nft license activate <KEY>)")?;
@@ -711,9 +725,11 @@ fn check() -> Result<(), String> {
     body.str_field("machine_id", &machine_id);
     body.end_object();
 
-    let v = call_endpoint(&cfg, "validate", &body.finish())?;
+    let v = match call_endpoint(&cfg, "validate", &body.finish()) {
+        Ok(v) => v,
+        Err(e) => return Ok(Answer::Nothing(e)),
+    };
     let now = state::now_unix();
-
     if v.ok {
         let mut updated = store_from_verdict(&store.key, &machine_id, &v, now);
         // validate returns no plan change normally; keep prior plan if blank.
@@ -721,35 +737,51 @@ fn check() -> Result<(), String> {
             updated.plan = store.plan.clone();
         }
         save_store(&updated)?;
-        println!(
-            "license OK ({} plan), next re-check by unix {}.",
-            updated.plan, updated.recheck_by_unix
-        );
-        return Ok(());
+        return Ok(Answer::Good(updated));
     }
+    if !is_a_verdict(&v) {
+        return Ok(Answer::Nothing(format!(
+            "the licence server could not answer (HTTP {})",
+            v.http_code
+        )));
+    }
+    save_store(&lapsed(store, &v.status, now))?;
+    Ok(Answer::Lapsed)
+}
 
-    // Not ok → cache the lapse, then stop enforcing.
-    let reason = match v.status.as_str() {
-        "blocked" => Reason::Blocked,
-        "suspended" => Reason::Suspended,
-        "expired" => Reason::Expired,
-        _ => Reason::Unknown,
-    };
-    let mut lapsed = store.clone();
-    lapsed.status = if v.status.is_empty() {
-        "expired".into()
-    } else {
-        v.status.clone()
-    };
-    lapsed.last_check = now;
-    let _ = save_store(&lapsed);
+/// Whether a refusal is about the key. An outage, a gateway or a captive portal
+/// answers too, and used to be taken for an expired licence.
+fn is_a_verdict(v: &Verdict) -> bool {
+    (400..500).contains(&v.http_code)
+        && matches!(
+            v.status.as_str(),
+            "expired" | "suspended" | "blocked" | "invalid" | "not_active" | "machine_mismatch"
+        )
+}
 
-    revert_enforcement();
-    Err(format!(
-        "license {} — enforcement reverted; this machine is no longer secured. \
-         Renew or contact the vendor, then: sudo ufw-nft license activate <KEY>",
-        reason.describe()
-    ))
+/// The signed grant goes: it says "active", and is newer than nothing.
+fn lapsed(store: Store, status: &str, now: u64) -> Store {
+    Store {
+        status: status.to_string(),
+        token: String::new(),
+        sig_ed25519: String::new(),
+        last_check: now,
+        ..store
+    }
+}
+
+/// The periodic heartbeat (run by a systemd timer): re-validate online and cache
+/// the verdict. Whatever comes of it, no rule changes.
+fn check() -> Result<(), String> {
+    match ask_server()? {
+        Answer::Good(s) => println!(
+            "license OK ({} plan), next re-check by unix {}.",
+            s.plan, s.recheck_by_unix
+        ),
+        Answer::Lapsed => {}
+        Answer::Nothing(why) => eprintln!("note: {why}; no rule changes because of that"),
+    }
+    warning().map_or(Ok(()), Err)
 }
 
 fn deactivate() -> Result<(), String> {
@@ -759,64 +791,65 @@ fn deactivate() -> Result<(), String> {
     Ok(())
 }
 
-/// Remove the enforced ruleset and its recorded state — the machine returns to
-/// unprotected. Used when a license lapses.
-fn revert_enforcement() {
-    let _ = crate::nft_run(&["delete", "table", "inet", "ufw"]);
-    state::clear();
-    eprintln!("  \u{26a0} reverted table inet ufw — the packet filter is no longer active.");
-}
-
 // ---------------------------------------------------------------------------
-// enforcement gate (called by apply / boot-apply / trial)
+// what the licence permits
 // ---------------------------------------------------------------------------
 
-/// Result of the pre-enforcement license gate.
-pub enum Gate {
-    /// Licensing is off, or the license is valid — go ahead.
-    Allow,
-    /// Licensing is on and the license is not valid — the caller must not enforce.
-    Deny(String),
+/// How this machine stands, from the cached verdict. `None`: licensing is off.
+fn standing() -> Option<(Validity, Option<Store>)> {
+    licensing_enabled().then(|| {
+        let store = trusted_store(load_store());
+        (evaluate(store.as_ref(), state::now_unix()), store)
+    })
 }
 
-/// Decide whether enforcement is permitted right now. When the cached verdict's
-/// grace window has elapsed, this attempts one online re-check before denying.
-pub fn gate_enforcement() -> Gate {
-    if !licensing_enabled() {
-        return Gate::Allow;
-    }
-    let now = state::now_unix();
-    match evaluate(trusted_store(load_store()).as_ref(), now) {
-        Validity::Valid => Gate::Allow,
-        Validity::NeedsRecheck => {
-            // Grace elapsed — confirm online. check() saves the fresh verdict.
-            match check() {
-                Ok(()) => match evaluate(trusted_store(load_store()).as_ref(), state::now_unix()) {
-                    Validity::Valid => Gate::Allow,
-                    other => Gate::Deny(deny_message(other)),
-                },
-                Err(e) => Gate::Deny(format!(
-                    "the license needs an online re-check and it could not be completed: {e}"
-                )),
-            }
+/// No key was ever activated here, though this install needs one.
+pub fn never_activated() -> bool {
+    matches!(standing(), Some((Validity::NotActivated, _)))
+}
+
+/// What the operator has to know about the licence, if anything.
+pub fn warning() -> Option<String> {
+    let (validity, store) = standing()?;
+    let since = store.map_or(0, |s| s.last_ok);
+    describe_problem(validity, since)
+}
+
+fn describe_problem(validity: Validity, last_ok: u64) -> Option<String> {
+    let problem = match validity {
+        Validity::Valid => return None,
+        Validity::NotActivated => {
+            return Some(
+                "this firewall is not activated on this machine, so no policy can be loaded. \
+                 Activate it: sudo ufw-nft license activate <KEY>"
+                    .into(),
+            )
         }
-        other => Gate::Deny(deny_message(other)),
-    }
+        Validity::Invalid(r) => format!("the licence for this machine {}", r.describe()),
+        Validity::NeedsRecheck => format!(
+            "the licence for this machine could not be confirmed since {}",
+            fmt_unix(last_ok)
+        ),
+    };
+    let remedy = match validity {
+        Validity::NeedsRecheck => "Once the server can be reached: sudo ufw-nft license check",
+        _ => "After renewing it: sudo ufw-nft license check",
+    };
+    Some(format!(
+        "{problem}. The rules that are loaded stay in force and come back at every boot, \
+         but no other policy can be loaded. {remedy}"
+    ))
 }
 
-fn deny_message(v: Validity) -> String {
-    match v {
-        Validity::NotActivated => "this firewall is not activated on this machine. \
-             Activate it first: sudo ufw-nft license activate <KEY>"
-            .to_string(),
-        Validity::Invalid(r) => format!(
-            "the license for this machine is {} — enforcement is disabled until it is renewed. \
-             Then: sudo ufw-nft license activate <KEY>",
-            r.describe()
-        ),
-        Validity::NeedsRecheck => "the license needs an online re-check.".to_string(),
-        Validity::Valid => "ok".to_string(),
+/// Whether a policy that is not in force yet may be loaded; `Err` says why not.
+/// Asks the server first if the cached verdict is too old to go by.
+pub fn permits_changes() -> Result<(), String> {
+    if let Some((Validity::NeedsRecheck, _)) = standing() {
+        if let Answer::Nothing(why) = ask_server()? {
+            eprintln!("note: {why}");
+        }
     }
+    warning().map_or(Ok(()), |w| Err(format!("not applied: {w}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -1127,6 +1160,44 @@ mod tests {
         let v = parse_verdict(409, &rej);
         assert!(!v.ok);
         assert_eq!(v.reason, "key_bound_to_another_machine");
+    }
+
+    #[test]
+    fn only_an_answer_about_the_key_counts_as_a_lapse() {
+        let v = |code, body: &str| parse_verdict(code, &json::parse(body).unwrap());
+        for status in ["expired", "suspended", "blocked", "invalid", "not_active"] {
+            let body = format!("{{\"ok\":false,\"status\":\"{status}\"}}");
+            assert!(is_a_verdict(&v(403, &body)), "{status}");
+            assert!(
+                !is_a_verdict(&v(500, &body)),
+                "{status}, but the server is broken"
+            );
+        }
+        for (code, body) in [
+            (500, r#"{"error":"lookup_failed"}"#),
+            (503, r#"{"error":"signing_not_configured"}"#),
+            (404, r#"{"code":"NOT_FOUND"}"#),
+            (401, r#"{"message":"Missing authorization header"}"#),
+            (400, r#"{"error":"bad_json"}"#),
+            (429, r#"{"status":"error"}"#),
+        ] {
+            assert!(!is_a_verdict(&v(code, body)), "{code} {body}");
+        }
+    }
+
+    #[test]
+    fn a_lapse_outranks_the_grant_signed_before_it() {
+        // A build that checks signatures believes the signed "active" over the
+        // text next to it, so a blocked key used to work on until its next check.
+        let mut before = store("active", 9_000, 5_000);
+        before.sig_ed25519 = "a valid signature".into();
+        let after = lapsed(before, "blocked", 1_000);
+        assert!(after.sig_ed25519.is_empty() && after.token.is_empty());
+        let s = trusted_store(Some(after)).unwrap();
+        assert_eq!(
+            evaluate(Some(&s), 1_000),
+            Validity::Invalid(Reason::Blocked)
+        );
     }
 
     #[test]

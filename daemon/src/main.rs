@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use ufw_daemon::audit::{AuditCategory, AuditLog};
 use ufw_daemon::config::Config;
-use ufw_daemon::failsafe::{self, EnforcementPosture, PathHealth};
+use ufw_daemon::failsafe::{self, EnforcementPosture};
 use ufw_daemon::identity::TrustDatabase;
 use ufw_daemon::ipc::{self, KernelEvent};
 use ufw_daemon::logging::{Enrichment, Logger};
@@ -432,12 +432,39 @@ fn run() -> Result<(), String> {
                      (policy will compile and the APIs will answer, but nothing will be filtered)."
                 ));
             }
-            // Running on with no kernel path: nothing is resident to enforce, so
-            // `fail_mode` decides the posture. `closed` (the default) must not
-            // leave the host silently open — it installs the emergency barrier;
-            // `open` keeps the host reachable and unfiltered, and says so.
-            match failsafe::posture(config.daemon.fail_mode, PathHealth::Unavailable) {
-                EnforcementPosture::FailClosedBarrier => {
+            // Running on without the module. That alone is no reason to close the
+            // host: see `failsafe::without_module`. If nothing enforces although
+            // it should, `fail_mode` decides the posture. `closed` (the default)
+            // must not leave the host silently open, so it installs the emergency
+            // barrier; `open` keeps the host reachable and unfiltered, and says so.
+            let posture = failsafe::without_module(
+                config.daemon.mode == EnforcementMode::Enforce,
+                failsafe::nft_policy_is_loaded(),
+            )
+            .map(|health| failsafe::posture(config.daemon.fail_mode, health));
+            if posture != Some(EnforcementPosture::FailClosedBarrier) {
+                // One from an earlier start, or from a version that put it up
+                // while only watching.
+                let note = match failsafe::remove_fail_closed_barrier() {
+                    Ok(false) => None,
+                    Ok(true) => Some(
+                        "removed the emergency fail-closed barrier: nothing calls for it any more"
+                            .to_string(),
+                    ),
+                    Err(why) => Some(why),
+                };
+                if let Some(text) = note {
+                    logs.note(
+                        &config.daemon.host_id,
+                        Severity::Warning,
+                        EventKind::SystemFault,
+                        text,
+                    );
+                }
+            }
+            match posture {
+                None => {}
+                Some(EnforcementPosture::FailClosedBarrier) => {
                     match failsafe::install_fail_closed_barrier(&failsafe_mgmt_ports(&config)) {
                         Ok(()) => {
                             audit_note(
@@ -471,7 +498,7 @@ fn run() -> Result<(), String> {
                         ),
                     }
                 }
-                EnforcementPosture::FailOpenUnprotected => {
+                Some(EnforcementPosture::FailOpenUnprotected) => {
                     logs.note(
                         &config.daemon.host_id,
                         Severity::Critical,
@@ -481,8 +508,8 @@ fn run() -> Result<(), String> {
                     );
                     eprintln!("ufwd: {message} — continuing without enforcement (fail_mode=open)");
                 }
-                // The other postures presume a resident path; not reachable here.
-                other => eprintln!("ufwd: {message} — posture {}", other.as_str()),
+                // The policy `ufw-nft` loaded goes on protecting the host.
+                Some(other) => eprintln!("ufwd: {message} — posture {}", other.as_str()),
             }
             None
         }

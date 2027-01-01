@@ -302,14 +302,23 @@ fn allow_rule(client: IpAddr, port: u16) -> String {
 /// `None` when it cannot be asked, and then a rule limited to an interface does
 /// not count as allowing the login.
 fn interface_towards(peer: IpAddr) -> Option<String> {
+    Some(route_towards(peer)?.0)
+}
+
+/// How packets to `peer` would leave: the interface, and the address of this
+/// host they would carry. Asks the kernel's routing table; sends nothing.
+pub fn route_towards(peer: IpAddr) -> Option<(String, IpAddr)> {
     let out = std::process::Command::new("ip")
         .args(["-o", "route", "get", &peer.to_string()])
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let mut words = text.split_whitespace();
-    words.find(|w| *w == "dev")?;
-    words.next().map(str::to_string)
+    let after = |key: &str| {
+        let mut words = text.split_whitespace();
+        words.find(|w| *w == key)?;
+        words.next()
+    };
+    Some((after("dev")?.to_string(), after("src")?.parse().ok()?))
 }
 
 #[cfg(test)]

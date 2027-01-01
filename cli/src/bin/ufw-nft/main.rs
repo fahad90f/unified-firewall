@@ -34,6 +34,7 @@
 //! this tool added and touches no other firewall rules on the host.
 
 mod dashboard;
+mod host_report;
 mod knock;
 mod license;
 mod ssh_guard;
@@ -111,7 +112,8 @@ USAGE:
     ufw-nft boot-apply [fallback.yaml]    Restore the last-applied policy at boot (for systemd)
     ufw-nft status                        Show the loaded ruleset and per-rule counters
     ufw-nft revert                        Remove the ruleset (table inet ufw)
-    ufw-nft check  <policy.yaml>          Compile and validate with nft, loading nothing
+    ufw-nft check  <policy.yaml>          Compile and validate with nft, loading nothing, and
+                                          show which ports it opens and closes on this host
     ufw-nft render <policy.yaml>          Print the exact ruleset `apply` would load
     ufw-nft dashboard [addr:port]         Serve the live web console (default 127.0.0.1:8787)
                       [--tls-cert F --tls-key F --tls-client-ca F]
@@ -121,7 +123,8 @@ USAGE:
     ufw-nft knock  <port> <k1> <k2>…      Hide a port behind a knock sequence (off | status)
     ufw-nft license activate <KEY>        Activate this machine (node-locked, one key one machine)
     ufw-nft license status [--refresh]    Show the license state (and re-check online with --refresh)
-    ufw-nft license check                 Re-validate online; revert enforcement if the key has lapsed
+    ufw-nft license check                 Re-validate online. A lapsed key blocks changes; loaded
+                                          rules stay in force
     ufw-nft --version | --help
 
 This is real enforcement: after `apply`, the kernel filters this machine's
@@ -218,14 +221,18 @@ fn load_policy(args: &LoadArgs) -> Result<(), String> {
             args.path.display(),
         ));
     }
-    if let license::Gate::Deny(why) = license::gate_enforcement() {
-        return Err(why);
+    // Loading what is in force already changes nothing.
+    let in_force = state::load().is_some_and(|st| st.ruleset == compiled.nft);
+    if !in_force {
+        license::permits_changes()?;
     }
     let sessions = ssh_guard::sessions();
     ssh_guard::check(&compiled.policy, args.mode, &sessions)?;
     // The kernel's own parser validates it before we commit anything live.
     nft_pipe(&compiled.nft, true)
         .map_err(|e| format!("the generated ruleset failed nft's own check: {e}"))?;
+
+    println!("{}", host_report::report(&compiled));
 
     let trial = match args.confirm_within {
         None if compiled.restrictive && !sessions.is_empty() => Some(CONFIRM_SECS),
@@ -485,15 +492,12 @@ fn cmd_expire_trial(args: &[String]) -> Result<(), String> {
 /// it is what comes back.
 ///
 /// Unlike `apply`, nothing here refuses: there is no operator to read a refusal,
-/// and the alternative would be a host that comes up with no firewall.
+/// and the alternative would be a host that comes up with no firewall. That goes
+/// for a lapsed licence, too. Only a machine that never had one, and so never had
+/// rules either, gets none here.
 fn cmd_boot_apply(args: &[String]) -> Result<(), String> {
-    // At boot a lapsed license means: come up unprotected and say so, rather
-    // than fail the unit or silently restore stale rules. (An unlicensed source
-    // build is ungated and falls straight through.)
-    if let license::Gate::Deny(why) = license::gate_enforcement() {
-        eprintln!("boot: not restoring the firewall — {why}");
-        eprintln!("  this machine is running UNPROTECTED until the license is renewed.");
-        return Ok(());
+    if let Some(warning) = license::warning() {
+        eprintln!("boot: \u{26a0} {warning}");
     }
     let _lock = state::Lock::take()?;
     let recorded = match state::load() {
@@ -527,6 +531,10 @@ fn cmd_boot_apply(args: &[String]) -> Result<(), String> {
         }
     }
 
+    if license::never_activated() {
+        eprintln!("boot: NO RULES ARE LOADED by this firewall.");
+        return Ok(());
+    }
     let fallback = args.first().ok_or_else(|| {
         "no recorded policy to restore and no fallback policy given \
          (usage: ufw-nft boot-apply <fallback.yaml>)"
@@ -606,6 +614,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
             describe_losses(&compiled.losses)
         );
     }
+    println!("{}", host_report::report(&compiled));
     println!(
         "ok: {} compiles to a ruleset nft accepts ({} would be enforced; nothing was loaded)",
         path.display(),
@@ -747,6 +756,9 @@ fn cmd_knock(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_status() -> Result<(), String> {
+    if let Some(warning) = license::warning() {
+        eprintln!("\u{26a0} {warning}");
+    }
     let out = nft_run(&["-t", "list", "table", "inet", "ufw"])?;
     if out.status.success() {
         print!("{}", String::from_utf8_lossy(&out.stdout));
@@ -783,6 +795,12 @@ fn cmd_revert(args: &[String]) -> Result<(), String> {
                 "reverted: removed table inet ufw; this tool's rules are no longer enforced"
             }
         );
+        if !keep_state && license::warning().is_some() {
+            println!(
+                "  \u{26a0} these rules cannot be loaded again until the licence is in order \
+                 (ufw-nft license status)"
+            );
+        }
         Ok(())
     } else {
         let err = String::from_utf8_lossy(&out.stderr);

@@ -31,12 +31,19 @@ ExecStop=/usr/local/bin/ufw-nft revert --keep-state
 # nothing else, so the capability set is bounded to exactly that — a bug in the
 # boot-apply path cannot reach mount, ptrace or module loading. It reads the
 # recorded/installed policy under /etc and /var and writes its state back, so
-# ProtectSystem=strict leaves /var writable via ReadWritePaths.
+# ProtectSystem=strict leaves only its own directories writable.
 CapabilityBoundingSet=CAP_NET_ADMIN
 AmbientCapabilities=CAP_NET_ADMIN
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/unified-firewall /run/unified-firewall
+# systemd makes these before it starts the program. Naming a directory that does
+# not exist in ReadWritePaths= keeps the whole unit from starting, and /run is
+# empty after every boot.
+RuntimeDirectory=unified-firewall
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+StateDirectory=unified-firewall
+StateDirectoryMode=0750
 ProtectHome=yes
 PrivateTmp=yes
 ProtectClock=yes

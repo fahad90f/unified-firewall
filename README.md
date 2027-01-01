@@ -6,7 +6,7 @@
   <a href="https://github.com/fahad90fa/Firewall/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/fahad90fa/Firewall/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-38bdf8?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux%20%C2%B7%20macOS-cbd5e1?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-1012%20passing-34d399?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-1241%20passing-34d399?style=flat-square">
   <img alt="Runtime dependencies" src="https://img.shields.io/badge/runtime%20deps-0-38bdf8?style=flat-square">
   <img alt="Language" src="https://img.shields.io/badge/Rust-stable-dea584?style=flat-square">
 </p>
@@ -104,7 +104,7 @@ nftables installed, the packet-layer policy can enforce **today**, no kernel
 module required:
 
 ```sh
-sudo ./install.sh       # build + install; activates nothing
+sudo ./install.sh       # build, install, show what changes here, ask, start
 firewall                # the live dashboard, at http://127.0.0.1:8787
 ```
 
@@ -112,7 +112,8 @@ From then on, `firewall` in a terminal is the whole project:
 
 ```sh
 firewall apply default_allow      # enforce: deny the indefensible, log the rest
-firewall trial default_deny 60    # try default-deny with a 60s auto-revert
+firewall check default_deny       # which ports it opens and closes here; loads nothing
+firewall trial my_policy 60       # try a policy with a 60s auto-revert
 firewall confirm                  # keep the policy that is on trial
 firewall status                   # the loaded rules, live packet counters
 firewall revert                   # back out completely
@@ -151,6 +152,23 @@ policy then runs on trial: without `confirm` in time, the previous rules come
 back. `cli/tests/server_policy_netns.rs` proves both with real packets, in
 network namespaces, over IPv4. The IPv6 rules are checked by nft's own parser
 only.
+
+### Next to other firewalls
+
+The installer, `check` and `apply` print, for every port a program listens on,
+who can reach it now and who can afterwards, and name the other firewalls they
+find: ufw (whose rules are counted in), firewalld, fail2ban and other nftables
+tables. None of them is changed. A connection needs all of them to let it
+through, so allowing a port here cannot open one that another firewall drops.
+
+**Ports that Docker publishes are not covered.** They are forwarded to the
+container and never reach the rules for this host, neither these nor ufw's.
+Publish them on `127.0.0.1` and let your web server pass requests on.
+
+`sudo ./install.sh --uninstall` removes the services, the programs and every rule
+this firewall loaded, and names what it leaves: your settings, records and logs.
+`tests/container/install.sh` proves this on a clean Ubuntu 24.04 with ufw and
+fail2ban active, including two reboots and the `.deb`.
 
 ## The live operations console
 

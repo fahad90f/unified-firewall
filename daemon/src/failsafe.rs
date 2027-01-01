@@ -30,6 +30,14 @@
 //! a hardcoded assumption. What is not acceptable is the previous behaviour:
 //! failing open by default, quietly.
 //!
+//! # What it does not apply to
+//!
+//! The module is optional, and a host without it is not a fault in itself. A
+//! daemon in monitor mode enforces nothing because it was told to, and a policy
+//! loaded with `ufw-nft` protects the host without any module. In both cases the
+//! barrier stays away ([`without_module`]): on a web server it would block the
+//! website and everything the server sends out.
+//!
 //! # Shape
 //!
 //! Like the watchdog, the decision is a pure function — [`posture`] maps
@@ -85,6 +93,29 @@ pub enum PathHealth {
     /// No enforcement is resident: the module never loaded, or a fault left
     /// nothing behind. This is the case [`FailMode`] decides.
     Unavailable,
+}
+
+/// What a missing kernel module means for the host. `None`: nothing is wrong.
+///
+/// The module is one of two ways to enforce, and the optional one. A daemon in
+/// monitor mode was asked to watch, not to block, so there is no enforcement to
+/// be missing. And while a policy that `ufw-nft` loaded is in force, the host is
+/// protected by that. Answering either with the barrier would cut off a healthy
+/// server: its website, its DNS, all it sends out.
+pub fn without_module(asked_to_enforce: bool, nft_policy_loaded: bool) -> Option<PathHealth> {
+    match (asked_to_enforce, nft_policy_loaded) {
+        (false, _) => None,
+        (true, true) => Some(PathHealth::LostButResident),
+        (true, false) => Some(PathHealth::Unavailable),
+    }
+}
+
+/// Whether `ufw-nft` has a policy loaded (it keeps it in `table inet ufw`).
+pub fn nft_policy_is_loaded() -> bool {
+    std::process::Command::new("nft")
+        .args(["list", "table", "inet", "ufw"])
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 /// What the daemon should do about enforcement, given the mode and the path.
@@ -157,7 +188,7 @@ pub const FAIL_CLOSED_TABLE: &str = "ufw_failsafe";
 ///
 /// It sits at a hook priority ahead of the compiler's table so that if both are
 /// somehow present, the barrier is not the thing that decides — it is a floor,
-/// not a replacement. Everything not named here is dropped: lateral movement,
+/// not a replacement. (A drop here is final, whatever that table accepts.) Everything not named here is dropped: lateral movement,
 /// exfil, and inbound scanning all stop while enforcement is down.
 pub fn fail_closed_ruleset(mgmt_ports: &[u16]) -> String {
     // De-duplicate and sort for a stable, reviewable ruleset; always keep 22
@@ -246,8 +277,9 @@ pub fn install_fail_closed_barrier(mgmt_ports: &[u16]) -> Result<(), String> {
     }
 }
 
-/// Remove the emergency barrier, once the enforcement path is restored.
-pub fn remove_fail_closed_barrier() -> Result<(), String> {
+/// Remove the emergency barrier, once nothing calls for it any more. `Ok(true)`
+/// if there was one.
+pub fn remove_fail_closed_barrier() -> Result<bool, String> {
     let out = std::process::Command::new("nft")
         .arg("delete")
         .arg("table")
@@ -255,16 +287,18 @@ pub fn remove_fail_closed_barrier() -> Result<(), String> {
         .arg(FAIL_CLOSED_TABLE)
         .output();
     match out {
-        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) if o.status.success() => Ok(true),
         // A missing table is success: the barrier is already gone.
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr);
             if err.contains("No such file") || err.contains("does not exist") {
-                Ok(())
+                Ok(false)
             } else {
                 Err(format!("nft could not delete the barrier: {}", err.trim()))
             }
         }
+        // Nor can there be one on a host without nft, such as Windows or macOS.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(format!("could not run nft to remove the barrier: {e}")),
     }
 }
@@ -316,6 +350,17 @@ mod tests {
             posture(FailMode::Open, PathHealth::Unavailable),
             EnforcementPosture::FailOpenUnprotected
         );
+    }
+
+    #[test]
+    fn a_missing_module_is_a_fault_only_if_nothing_else_enforces() {
+        assert_eq!(without_module(false, false), None);
+        assert_eq!(without_module(false, true), None);
+        assert_eq!(
+            without_module(true, true),
+            Some(PathHealth::LostButResident)
+        );
+        assert_eq!(without_module(true, false), Some(PathHealth::Unavailable));
     }
 
     #[test]

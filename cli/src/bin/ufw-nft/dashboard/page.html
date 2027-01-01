@@ -806,6 +806,7 @@
   </nav>
 
   <main>
+    <div class="alertbar" id="noticeBar" role="alert" style="display:none"></div>
     <section id="overview">
       <div class="alertbar" id="alertBar" role="alert" style="display:none"></div>
       <div class="ribbon warn" id="ribbon"><span class="rp"></span><div class="rb"><div class="rt">Connecting…</div><div class="rd">Waiting for the first snapshot from this host.</div></div></div>
@@ -1319,6 +1320,8 @@ function render(){
   const s=state;
   $("hostName").textContent = s.host||"host";
   $("updatedAt").textContent = "· "+tstr(s.generated_at);
+  $("noticeBar").textContent = s.notice ? s.notice[0].toUpperCase()+s.notice.slice(1) : "";
+  $("noticeBar").style.display = s.notice?"":"none";
   renderPosture(s);
   renderRibbon(s);
   renderDefense(s);

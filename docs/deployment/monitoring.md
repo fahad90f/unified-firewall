@@ -99,10 +99,13 @@ Three things the daemon now surfaces without you having to go looking:
   `intact` or names the first break. Ship the periodic `audit[...] chain head`
   events to a remote sink so tail truncation of the local file is detectable
   against a head you kept elsewhere.
-- **Fail-safe posture.** If the kernel enforcement path is unavailable and you
-  run without it, `daemon.fail_mode = closed` (the default) installs an emergency
-  default-deny barrier that keeps management access; `open` leaves the host
-  reachable and unfiltered. Either way the daemon says which, at Critical.
+- **Fail-safe posture.** If the daemon is told to enforce (`mode = "enforce"`) and
+  nothing does, neither the kernel module nor a policy loaded by `ufw-nft`,
+  `daemon.fail_mode = closed` (the default) installs an emergency default-deny
+  barrier that keeps management access; `open` leaves the host reachable and
+  unfiltered. Either way the daemon says which, at Critical. In monitor mode there
+  is no barrier: it would take a healthy server offline. The barrier also blocks
+  websites and outgoing traffic.
 
 ## An honest caveat
 

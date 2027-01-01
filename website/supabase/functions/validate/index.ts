@@ -8,7 +8,9 @@
 // On success it refreshes last_seen_at (so the admin dashboard shows liveness)
 // and returns a fresh signed token extending the offline grace window.
 
-import { serviceClient, json, signToken, signBodyEd25519, clientIp, CORS } from "../_shared/util.ts";
+import {
+  serviceClient, json, refuseUnlessSigning, signToken, signBodyEd25519, clientIp, CORS,
+} from "../_shared/util.ts";
 
 interface Body {
   license_key?: string;
@@ -20,6 +22,8 @@ const GRACE_HOURS = 72;
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   if (req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  const refusal = refuseUnlessSigning();
+  if (refusal) return refusal;
 
   let body: Body;
   try {

@@ -66,6 +66,26 @@ function b64url(bytes: Uint8Array): string {
   return s.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+// What tokens were signed with when no secret was set. It is in the public
+// source, so whoever has it can sign, too.
+const OLD_PUBLIC_FALLBACK = "dev-unsigned-secret-change-me";
+
+function signingSecret(): string | null {
+  const secret = (Deno.env.get("LICENSE_SIGNING_SECRET") ?? "").trim();
+  return secret && secret !== OLD_PUBLIC_FALLBACK ? secret : null;
+}
+
+/**
+ * The refusal to send when no signing secret is set, or null. To be asked before
+ * anything else: a key must not be tied to a machine that then gets no licence.
+ * The firewall takes a 5xx for what it is, a server problem, and changes nothing.
+ */
+export function refuseUnlessSigning(): Response | null {
+  if (signingSecret()) return null;
+  console.error("LICENSE_SIGNING_SECRET is not set: refusing every request (see DEPLOYMENT.md)");
+  return json({ error: "signing_not_configured" }, 503);
+}
+
 /**
  * A signed activation token: base64url(payload).base64url(HMAC-SHA256).
  * Lets the client carry an offline grace period between online re-checks. The
@@ -73,7 +93,8 @@ function b64url(bytes: Uint8Array): string {
  * public key the client can verify but not sign with) — a documented upgrade.
  */
 export async function signToken(payload: Record<string, unknown>): Promise<string> {
-  const secret = Deno.env.get("LICENSE_SIGNING_SECRET") ?? "dev-unsigned-secret-change-me";
+  const secret = signingSecret();
+  if (!secret) throw new Error("LICENSE_SIGNING_SECRET is not set");
   const enc = new TextEncoder();
   const body = b64url(enc.encode(JSON.stringify(payload)));
   const key = await crypto.subtle.importKey(

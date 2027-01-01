@@ -37,10 +37,11 @@ Two operator steps (Supabase dashboard — cannot be done from code):
 
 1. **Signing secret.** Project Settings → Edge Functions → Secrets → add
    `LICENSE_SIGNING_SECRET` = a long random value
-   (`openssl rand -hex 32`). Until set, tokens sign with a weak fallback.
+   (`openssl rand -hex 32`). Until it is set, `activate` and `validate` answer
+   503 and sign nothing. Set it **before** you deploy these two functions.
 2. **Admin password.** Authentication → Users → Add user →
-   `metaversefilix@gmail.com` + a password + *Auto Confirm*. (The `admin_users`
-   row only authorizes the email; this gives it a login.)
+   `admin@example.com` (your own address) + a password + *Auto Confirm*. (The
+   `admin_users` row only authorizes the email; this gives it a login.)
 
 Re-deploy from source (the committed `website/supabase/*` is the source of
 truth):
@@ -86,25 +87,29 @@ Custom domain: Vercel → Project → Settings → Domains.
 
 Built by [`build/linux/build-deb.sh`](build/linux/build-deb.sh) and served from
 the site at `/downloads/unified-firewall_<version>_amd64.deb`. On install it runs
-in monitor mode; **enforcement requires an activated license** (gating is on
-because the package ships `/etc/unified-firewall/license.conf`).
+in monitor mode, and **no rules are loaded without an activated license** (gating
+is on because the package ships `/etc/unified-firewall/license.conf`).
 
 ```sh
 sudo apt install ./unified-firewall_0.1.0_amd64.deb
 sudo firewall license activate <KEY>       # node-locks this machine
 firewall license status
-sudo firewall apply default_allow          # enforce once activated
+sudo firewall check web_server_behind_proxy   # what would open and close here
+sudo firewall apply web_server_behind_proxy   # over SSH: on trial until `confirm`
 ```
 
-A systemd timer re-checks the license periodically; on expiry / suspend / block
-it reverts the nftables table (monitor-only) and warns.
+A systemd timer re-checks the license periodically. On expiry / suspend / block,
+or when the license server cannot be reached, the loaded rules **stay** and come
+back at boot. Applying a different policy is refused until the license is in
+order, and the command, the log and the console say so
+(`cli/tests/license_netns.rs`).
 
 **Signed distribution (recommended over a loose `.deb`):** publish via a
 GPG-signed apt repo so `apt` verifies every install — `build/linux/sign-release.sh`
 + [`docs/apt-repo.md`](docs/apt-repo.md).
 
-**Kernel module:** the package ships the module source and builds it via DKMS at
-install (identity/DPI enforcement); see [`SECURITY.md`](SECURITY.md) for the
+**Kernel module:** the package ships the module source and does not build it
+(identity/DPI enforcement; `sudo dkms install unified-firewall/<version>`); see [`SECURITY.md`](SECURITY.md) for the
 Secure-Boot and enforce-mode notes.
 
 ---
@@ -117,4 +122,5 @@ Secure-Boot and enforce-mode notes.
    `sudo firewall license activate <KEY>`.
 4. Back in `/#admin`, the key shows the bound machine and a fresh **last-seen** —
    the loop works. Try **Suspend**/**Block** and run `firewall license check` on
-   the box to see enforcement revert.
+   the box: it warns, `firewall apply` refuses a different policy, and
+   `firewall status` still shows the rules.

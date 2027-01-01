@@ -52,6 +52,9 @@ fn license_status() -> (&'static str, String) {
             "licensing off (no /etc/unified-firewall/license.conf)".into(),
         );
     }
+    if let Some(warning) = crate::license::warning() {
+        return ("off", warning);
+    }
     match crate::license::load_store() {
         Some(s) => {
             let build = if cfg!(feature = "tls") {

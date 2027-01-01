@@ -188,7 +188,8 @@ a thing a person can install, run, or recover from. Shipping means:
   controller closes the first; only runtime closes the second.
 - **An explicit fail-safe posture.** *Now built.* Beyond the watchdog (which
   supervises a path that *was* working), the daemon now makes a deliberate choice
-  about what happens when it cannot enforce at all: `daemon.fail_mode`
+  about what happens when it was told to enforce and nothing does (neither the
+  module nor a policy loaded by `ufw-nft`): `daemon.fail_mode`
   (`daemon/src/failsafe.rs`) is `closed` by default and installs an emergency
   default-deny nftables barrier that keeps the operator in (loopback, established
   flows, management/SSH ports), or `open` to leave the host reachable and

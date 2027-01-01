@@ -34,7 +34,14 @@ ProtectSystem=strict
 # Its record of who was blocked and why, and the auto-response settings.
 StateDirectory=unified-firewall
 StateDirectoryMode=0750
-ReadWritePaths=/run/unified-firewall /var/log/unified-firewall
+# systemd makes these before it starts the program. Naming a directory that does
+# not exist in ReadWritePaths= keeps the whole unit from starting, and /run is
+# empty after every boot.
+RuntimeDirectory=unified-firewall
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+LogsDirectory=unified-firewall
+LogsDirectoryMode=0750
 ProtectHome=yes
 ProtectClock=yes
 ProtectHostname=yes

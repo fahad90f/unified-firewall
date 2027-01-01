@@ -41,7 +41,7 @@ blocks is a vulnerability in the operator.
 | Layer | Mechanism | Status |
 | --- | --- | --- |
 | **L3/L4 packet policy** | one `nftables` table (`inet ufw`), compiled from your policy | **Enforces today.** No kernel module required. |
-| **Identity-aware / DPI** | ring-0 kernel module (`ufw.ko`) + eBPF, policy over netlink | **Available via the shipped DKMS module**, off by default (`mode=monitor`). Not externally audited — see below. |
+| **Identity-aware / DPI** | ring-0 kernel module (`ufw.ko`) + eBPF, policy over netlink | **Available via the shipped module source**, off by default: no installer builds it unless asked (`UFW_KMOD=1`, or `dkms install`). Not externally audited — see below. |
 | **Detection** (IDS/IPS sigs, WAF, egress anomaly, port-scan, C2 beaconing, brute-force, DNS-tunnel, honeypot/deception, JA3/JA4) | user-space daemon + console | Detects and logs; enforcement of a detection is a separate, opt-in response. The WAF (`ufw-waf`) sees only what your web server sends through it, is not started by the installers and reports by default instead of blocking. Its efficacy is **measured** (27 of 29 attacks, 0 of 13 harmless requests, on a small corpus of our own) — see `docs/design/detection-efficacy.md`. |
 | **Licensing / activation** | Supabase edge functions + a client node-lock | A **deterrent**, not DRM (see `website/LICENSING.md`). |
 
@@ -57,6 +57,20 @@ at that moment, and over SSH it loads a default-deny policy only on trial, until
 `ufw-nft confirm`. Tested with real packets in network namespaces
 (`cli/tests/server_policy_netns.rs`), over IPv4. This protects the logins it can
 see: it cannot know about an address you will connect from tomorrow.
+
+**Ports published by Docker are not covered.** There are rules for traffic that
+ends on this host and for traffic that starts there, none for what is forwarded.
+`check` says so when it finds forwarding.
+
+**Licensing never switches protection off.** When a key lapses or its server is
+unreachable, loaded rules stay and are restored at boot; only a different policy
+is refused. An error of the server is not an answer about the key
+(`cli/tests/license_netns.rs`). The server functions sign nothing without
+`LICENSE_SIGNING_SECRET` (`website/supabase/tests/signing.test.mjs`).
+
+**The daemon does not block in monitor mode.** Its emergency barrier, which lets
+in SSH only, goes up only if it was told to enforce and neither the kernel module
+nor a loaded policy does (`daemon/tests/shipped_config.rs`).
 
 ## Audit status (honest)
 

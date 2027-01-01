@@ -113,14 +113,19 @@ bytes **in the kernel**.
 
 ## Fail-safe posture
 
-- Default install is **monitor mode** — observes, does not block; nothing can
-  cut your own access until you deliberately `apply`.
+- A default install from source loads `monitor_baseline`: it allows by default
+  and denies remote desktop, cleartext logins, outbound SMB and bogon addresses.
+  The installer first prints which ports that changes. The `.deb` loads no rules
+  before a key is activated. The daemon starts in monitor mode and blocks nothing
+  (`daemon/tests/shipped_config.rs`, `tests/container/install.sh`).
 - `trial <policy> <secs>` arms a detached auto-revert so a lockout heals itself.
 - On Secure Boot, an unsigned module **fails closed** (won't load) rather than
   loading unverified ring-0 code.
-- A lapsed license reverts enforcement to unprotected + warns, rather than
-  silently keeping stale rules.
-- **When enforcement is unavailable**, `daemon.fail_mode` decides the posture as
+- A lapsed license, or a license server that cannot be reached, never removes
+  rules. They stay and come back at boot; applying a different policy is refused,
+  with a warning in the command, the log and the console.
+- **When enforcement was asked for (`mode = "enforce"`) and is unavailable**, with
+  neither the kernel module nor a policy loaded by `ufw-nft`, `daemon.fail_mode` decides the posture as
   an explicit operator choice (`daemon/src/failsafe.rs`): `closed` (default)
   installs an emergency default-deny nftables barrier that keeps the operator in
   (loopback, established flows, management/SSH ports); `open` leaves the host

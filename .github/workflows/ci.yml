@@ -180,6 +180,14 @@ jobs:
         env:
           UFW_NETNS_REQUIRE: "1"
         run: sudo -E env "PATH=$PATH" cargo test -p ufw-cli --test console_access_netns
+      # The report on what a policy opens and closes, against what then gets
+      # through; a licence that lapses; the daemon as installed, without a module.
+      - name: Host report, lapsed licence, shipped daemon settings
+        env:
+          UFW_NETNS_REQUIRE: "1"
+        run: |
+          sudo -E env "PATH=$PATH" cargo test -p ufw-cli --test host_report_netns --test license_netns
+          sudo -E env "PATH=$PATH" cargo test -p ufw-daemon --test shipped_config
       - name: Real-packet enforcement in a throwaway netns
         env:
           UFW_NFT_REQUIRE: "1"
@@ -187,3 +195,22 @@ jobs:
         # Root for the network namespace and CAP_NET_ADMIN; -E env "PATH=$PATH"
         # carries the runner's rustup toolchain into the root shell.
         run: sudo -E env "PATH=$PATH" cargo test -p ufw-e2e --test enforcement_conformance -- --test-threads=1
+
+  # install.sh and the .deb on a clean Ubuntu with systemd, ufw and fail2ban: the
+  # server stays reachable, through two reboots, and nothing is left afterwards.
+  install-uninstall:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release -p ufw-cli -p ufw-daemon
+      - run: tests/container/install.sh
+
+  # The licence server signs nothing without a secret of its own.
+  licence-server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test website/supabase/tests/signing.test.mjs

@@ -3,9 +3,9 @@
 The site sells **node-locked, time-limited keys**. One key activates **one
 machine** for a fixed period (monthly by default). The firewall phones home to
 activate and then re-checks periodically; when a key expires — or an admin
-suspends or blocks it — the firewall stops enforcing and reverts the machine to
-unprotected, with a warning (that revert lives in the Rust agent; see
-[Part 2](#part-2--the-firewall-side) below).
+suspends or blocks it — the rules that are loaded stay in force, and the firewall
+refuses to apply a different policy until the key is in order, with a warning
+(see [Part 2](#part-2--the-firewall-side) below).
 
 Everything money-and-access lives **server-side**. The browser never touches the
 license tables — Row-Level Security denies it — so the only way in is through
@@ -71,8 +71,10 @@ not fully wired until they are:
    ```sh
    supabase secrets set LICENSE_SIGNING_SECRET="$(openssl rand -hex 32)"
    ```
-   Until it is set, `activate`/`validate` sign tokens with a weak built-in
-   fallback. `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY`
+   Until it is set, `activate`/`validate` refuse every request with
+   `503 signing_not_configured`, before they touch the database. Firewalls that
+   are already activated keep running: a 5xx is not a verdict about their key.
+   `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY`
    are injected automatically — do not set those by hand.
 
 2. **Give the seeded admin a password.** The `admin_users` row authorizes the
@@ -122,13 +124,17 @@ The Rust agent (`cli/src/bin/ufw-nft/license.rs`) consumes this backend:
 - `firewall license status [--refresh]` shows the cached state; `--refresh`
   re-checks online first.
 - `firewall license check` → `POST /functions/v1/validate`. A systemd timer
-  (`ufw-license-check.timer`, ~every 6h + at boot) runs it; on `expired` /
-  `suspended` / `blocked` it **reverts `table inet ufw` and warns**, per the
-  product's "revert to unprotected + warn" behaviour. A 72h offline grace window
-  means a transient network blip never drops protection on its own.
-- `apply`, `boot-apply` and `trial` are gated: with a valid license they proceed;
-  otherwise enforcement is refused (at boot the machine comes up unprotected and
-  says so, rather than restoring stale rules).
+  (`ufw-license-check.timer`, ~every 6h + at boot) runs it and caches the
+  verdict. **It never changes a rule.**
+- `apply` and `trial` are gated: with a valid license they proceed. On `expired` /
+  `suspended` / `blocked` they refuse any policy other than the one in force.
+- **A lapse never takes protection away.** The loaded rules stay in force, and
+  `boot-apply` restores them at every boot. The command, the log
+  (`journalctl -u ufw-license-check`, a failed unit) and the console say so.
+- A server that is unreachable or answers with an error of its own is not a
+  lapse. A cached verdict is good for 72h; after that, changes are refused until
+  the server answers again, and the loaded rules stay as above.
+- A machine that was never activated has never had rules, and gets none at boot.
 
 **Opt-in by construction.** Gating turns on only when
 `/etc/unified-firewall/license.conf` exists — the `.deb` ships it, so packaged
