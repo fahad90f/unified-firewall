@@ -5,7 +5,6 @@
 # Debian-family host with dpkg.
 #
 #   sh build/linux/build-deb.sh            # -> dist/unified-firewall_<ver>_<arch>.deb
-#   VERSION=0.1.2 sh build/linux/build-deb.sh
 #
 # What it installs on the target (mirrors install.sh, adapted to /usr):
 #   /usr/bin/{ufw-nft,ufwctl,ufw-daemon,ufw-waf,firewall}
@@ -20,9 +19,9 @@
 # installs, checks and purges the result on a clean Ubuntu.
 set -eu
 
-VERSION="${VERSION:-0.1.2}"
-RELEASE_DATE="${RELEASE_DATE:-2026-08-31}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+VERSION="${VERSION:-$(sh "$ROOT/build/linux/version.sh")}"
+RELEASE_DATE="${RELEASE_DATE:-2027-01-01}"
 ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
 
 # Reproducible builds: the same source must produce a byte-identical .deb.
@@ -231,10 +230,9 @@ cat > "$STAGE/usr/share/metainfo/dev.unifiedfirewall.UnifiedFirewall.metainfo.xm
     <release version="$VERSION" date="$RELEASE_DATE">
       <description>
         <p>
-          First public Linux release: nftables packet enforcement, identity-aware
-          policy, IDS/IPS signatures, egress-anomaly and beaconing detection, an
-          adaptive auto-response engine, and the live console. Installs in monitor
-          mode.
+          For a server behind a proxy such as Cloudflare. Policies, settings and
+          local rules are kept on an upgrade. The Identity/DPI kernel module is
+          optional and off.
         </p>
       </description>
     </release>
@@ -273,10 +271,11 @@ CHANGELOG_DATE="$(date -uR -d "$RELEASE_DATE" 2>/dev/null || echo 'Sat, 22 Aug 2
 cat > "$STAGE/usr/share/doc/unified-firewall/changelog.Debian" <<CHG
 unified-firewall ($VERSION) unstable; urgency=medium
 
-  * First public Linux release: kernel-level packet enforcement via nftables,
-    identity-aware policy, IDS/IPS signatures, egress-anomaly and beaconing
-    detection, an adaptive auto-response engine, and the live web console.
-    Installs in monitor mode.
+  * For a server behind a proxy such as Cloudflare. What changed, and what each
+    test proves, is in the commits since 0.1.2.
+  * Your policies, settings and local-rules.yaml are kept. A shipped policy that
+    you edited stays, and the new version is next to it as <name>.new.
+  * Loaded rules are replaced the next time you run `firewall apply`.
 
  -- Unified Firewall <support@unifiedfirewall.dev>  $CHANGELOG_DATE
 CHG

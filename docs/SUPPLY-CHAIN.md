@@ -59,6 +59,11 @@ identical SHA-256 (falling back to `diffoscope` to show any difference if it eve
 fails). This is the property that lets a third party rebuild the shipped `.deb`
 from source and confirm, byte for byte, that it matches.
 
+For the package on the website there is a script that does it:
+`build/linux/release-deb.sh --check`. It builds in a pinned container image
+without a network, from the crates that `Cargo.lock` names, and compares. CI runs
+it on every change.
+
 ## Verifying an install
 
 - The installed binaries live under `PREFIX/bin` (default `/usr/local/bin`);

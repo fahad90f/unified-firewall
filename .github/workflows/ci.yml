@@ -205,6 +205,13 @@ jobs:
       - run: cargo build --release -p ufw-cli -p ufw-daemon
       - run: tests/container/install.sh
 
+  # The package that the website offers is what this source makes, byte for byte.
+  website-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: build/linux/release-deb.sh --check
+
   # The licence server signs nothing without a secret of its own.
   licence-server:
     runs-on: ubuntu-latest

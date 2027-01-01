@@ -14,7 +14,7 @@ and it happens automatically. Anyone can verify that a given `.deb` was built
 from a specific commit by our workflow:
 
 ```sh
-gh attestation verify unified-firewall_0.1.0_amd64.deb --repo fahad90fa/Firewall
+gh attestation verify unified-firewall_<version>_amd64.deb --repo fahad90fa/Firewall
 ```
 
 This proves *provenance* (who built it, from what source, in what workflow),

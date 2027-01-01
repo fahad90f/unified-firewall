@@ -48,7 +48,7 @@
 
 set -eu
 
-VERSION="${VERSION:-0.1.2}"
+VERSION="${VERSION:-$(sh "$HERE/build/linux/version.sh")}"
 PREFIX="${PREFIX:-/usr/local}"
 BIN="$PREFIX/bin"
 ETC="/etc/unified-firewall"
