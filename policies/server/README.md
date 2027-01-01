@@ -59,6 +59,15 @@ It lists the connections that are open now and that the policy would stop the ne
 time, and the git repositories in those folders that fetch over SSH. It cannot know
 about a program that is not connected at that moment.
 
+### Ping
+
+The server answers pings and does not send any itself: a ping can carry data, any
+program may send one, and it would go around the rules below. If you want to ping
+from the server, `local-rules.yaml` has an example that lets only root do it. Of
+the other ICMP messages the policy accepts those a server needs, listed by name in
+the policy; `cli/tests/server_policy_netns.rs` sends all 256 types of both
+protocols and compares what arrives.
+
 ### Each application only what it needs
 
 The policy lets every program on the server connect to any address on port 443. If

@@ -11,8 +11,8 @@
 #
 #   in    80 and 443, only from Cloudflare's address ranges
 #         SSH (22) from anywhere, at most 10 new connections a minute per address
-#         ping
-#   out   DNS, NTP, HTTPS, and HTTP (package mirrors)
+#         ping, and the network's own messages that a server needs
+#   out   DNS, NTP, HTTPS, and HTTP (package mirrors); no ping
 #   both  everything on the loopback interface, and replies to all of the above
 #
 # Everything else is dropped. PostgreSQL, Redis and the applications' own ports
@@ -103,19 +103,55 @@ rules:
     action: allow
     interfaces: [lo]
 
-  # Path-MTU discovery and, on IPv6, finding the router. Without them
-  # connections stall on large packets, or IPv6 stops working altogether.
-  - id: allow-icmp
+  # ICMP, type by type. "Unreachable" and "too big" tell the server to send smaller
+  # packets; without them connections stall. Left out are redirects, which let
+  # somebody on the same network change where the server sends its traffic, and
+  # everything that only tells a stranger about the server.
+  - id: allow-icmp-in
+    description: "Ping, and word of packets that did not arrive"
     priority: 20
     layer: packet
+    direction: inbound
     action: allow
     protocol: icmp
+    icmp_types: [echo-request, destination-unreachable, time-exceeded, parameter-problem]
 
-  - id: allow-icmpv6
+  # IPv6 does not work at all without some of these: it finds the router and the
+  # neighbours on its network with them, again every few minutes.
+  - id: allow-icmpv6-in
+    description: "The same for IPv6, and finding the router and the neighbours"
     priority: 21
     layer: packet
+    direction: inbound
     action: allow
     protocol: icmpv6
+    icmp_types:
+      - echo-request
+      - destination-unreachable
+      - packet-too-big
+      - time-exceeded
+      - parameter-problem
+      - nd-router-advert
+      - nd-neighbor-solicit
+      - nd-neighbor-advert
+      - mld-listener-query
+
+  # What the server answers goes out as a reply. It does not ping others: a ping can
+  # carry data, and every program may send one. local-rules.yaml has a rule for it.
+  - id: allow-icmpv6-out
+    description: "Finding the router and the neighbours"
+    priority: 22
+    layer: packet
+    direction: outbound
+    action: allow
+    protocol: icmpv6
+    icmp_types:
+      - nd-router-solicit
+      - nd-neighbor-solicit
+      - nd-neighbor-advert
+      - mld-listener-report
+      - mld-listener-done
+      - mld2-listener-report
 
   # Address renewal, for hosts that get theirs from DHCP.
   - id: allow-dhcp-client

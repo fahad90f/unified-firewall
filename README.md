@@ -173,8 +173,7 @@ Before anything changes, `apply` checks every SSH login that is open at that
 moment and refuses a policy that would cut one off. Over SSH, a default-deny
 policy then runs on trial: without `confirm` in time, the previous rules come
 back. `cli/tests/server_policy_netns.rs` proves both with real packets, in
-network namespaces, over IPv4. The IPv6 rules are checked by nft's own parser
-only.
+network namespaces, over IPv4 and over IPv6.
 
 ### Next to other firewalls
 

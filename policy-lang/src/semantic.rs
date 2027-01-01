@@ -48,6 +48,37 @@ pub fn analyze(doc: &ast::PolicyDocument, default_name: &str) -> Outcome<Compile
     analyze_for(doc, default_name, &Platform::ALL, None)
 }
 
+/// By the names `nft` has for them.
+const ICMP_TYPES: &[(&str, u8)] = &[
+    ("echo-reply", 0),
+    ("destination-unreachable", 3),
+    ("redirect", 5),
+    ("echo-request", 8),
+    ("router-advertisement", 9),
+    ("router-solicitation", 10),
+    ("time-exceeded", 11),
+    ("parameter-problem", 12),
+    ("timestamp-request", 13),
+    ("timestamp-reply", 14),
+];
+const ICMPV6_TYPES: &[(&str, u8)] = &[
+    ("destination-unreachable", 1),
+    ("packet-too-big", 2),
+    ("time-exceeded", 3),
+    ("parameter-problem", 4),
+    ("echo-request", 128),
+    ("echo-reply", 129),
+    ("mld-listener-query", 130),
+    ("mld-listener-report", 131),
+    ("mld-listener-done", 132),
+    ("nd-router-solicit", 133),
+    ("nd-router-advert", 134),
+    ("nd-neighbor-solicit", 135),
+    ("nd-neighbor-advert", 136),
+    ("nd-redirect", 137),
+    ("mld2-listener-report", 143),
+];
+
 /// [`analyze`], knowing what the result is for: see `CompileOptions::platforms`
 /// and `CompileOptions::user_id`.
 pub fn analyze_for(
@@ -484,6 +515,7 @@ impl Analyzer {
         let schedule = rule.schedule.as_ref().and_then(|s| self.lower_schedule(s));
         let rate_limit = self.lower_rate_limit(rule, action);
         let users = self.lower_users(rule, direction);
+        let icmp_types = self.lower_icmp_types(rule, action, protocol);
 
         let log = rule
             .log
@@ -573,6 +605,7 @@ impl Analyzer {
                 tags: tags.clone(),
                 rate_limit,
                 users: users.clone(),
+                icmp_types: icmp_types.clone(),
             };
 
             self.apply_perimeter_upgrade(&mut compiled, profile, rule.span);
@@ -657,6 +690,82 @@ impl Analyzer {
             }
         }
         out.sort();
+        out
+    }
+
+    /// Lower `icmp_types:`. Left out, every type would be allowed, so mistakes are
+    /// errors.
+    fn lower_icmp_types(
+        &mut self,
+        rule: &ast::Rule,
+        action: Action,
+        protocol: Protocol,
+    ) -> Vec<u8> {
+        let Some((span, types)) = &rule.icmp_types else {
+            return Vec::new();
+        };
+        let id = rule.id.as_ref().map_or("?", |i| i.value.as_str());
+        let names = match protocol {
+            Protocol::Icmp => ICMP_TYPES,
+            Protocol::IcmpV6 => ICMPV6_TYPES,
+            _ => {
+                self.err(
+                    codes::BAD_LITERAL,
+                    *span,
+                    format!("rule `{id}`: `icmp_types:` needs `protocol: icmp` or `icmpv6`"),
+                );
+                return Vec::new();
+            }
+        };
+        if types.is_empty() {
+            self.err(
+                codes::EMPTY_SELECTOR,
+                *span,
+                format!("rule `{id}`: `icmp_types:` names no type"),
+            );
+        }
+        if !matches!(action, Action::Allow | Action::AllowInspect) {
+            // Where the type cannot be checked, a deny would cut off everything.
+            self.err(
+                codes::BAD_LITERAL,
+                *span,
+                format!("rule `{id}`: `icmp_types:` applies only to `allow` rules"),
+            );
+        }
+        let mut out: Vec<u8> = Vec::new();
+        for t in types {
+            let known = names
+                .iter()
+                .find(|(name, _)| *name == t.value)
+                .map(|(_, n)| *n)
+                .or_else(|| t.value.parse().ok());
+            match known {
+                Some(n) => out.push(n),
+                None => {
+                    let all: Vec<&str> = names.iter().map(|(name, _)| *name).collect();
+                    self.diags.push(
+                        Diagnostic::error(
+                            codes::UNKNOWN_ENUM,
+                            t.span,
+                            format!("rule `{id}`: `{}` is not a type of this protocol", t.value),
+                        )
+                        .with_help(format!("use a number or one of {}", all.join(", "))),
+                    );
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        if !self.nftables_only {
+            self.note(
+                codes::ICMP_TYPES_PLATFORM,
+                *span,
+                format!(
+                    "`{id}` allows some ICMP types; only nftables on Linux tells them apart, \
+                     elsewhere the rule allows all of them"
+                ),
+            );
+        }
         out
     }
 
@@ -1870,6 +1979,35 @@ mod tests {
         }
         let odd = compile(&text("outbound", "['a\" drop']"), &[Platform::Linux]);
         assert_eq!(codes_of(&odd), [codes::BAD_LITERAL]);
+    }
+
+    #[test]
+    fn icmp_types_are_checked_and_become_numbers() {
+        let text = |protocol: &str, action: &str, types: &str| {
+            format!(
+                "{BASE}rules:\n  - id: a\n    action: {action}\n    protocol: {protocol}\n    \
+                 icmp_types: {types}\n"
+            )
+        };
+        let types = |p: &str, t: &str| compile_ok(&text(p, "allow", t)).rules[0].icmp_types.clone();
+        assert_eq!(types("icmp", "[echo-request, 3, echo-request]"), [3, 8]);
+        assert_eq!(types("icmpv6", "[packet-too-big, echo-request]"), [2, 128]);
+        // The same name can be another number in the other protocol, or none.
+        for (protocol, action, types) in [
+            ("icmp", "allow", "[packet-too-big]"),
+            ("icmp", "allow", "[256]"),
+            ("icmp", "allow", "[]"),
+            ("icmp", "allow", "[ping]"),
+            ("icmp", "deny", "[redirect]"),
+            ("tcp", "allow", "[echo-request]"),
+            ("any", "allow", "[echo-request]"),
+        ] {
+            let d = diags_of(&text(protocol, action, types));
+            assert!(d.has_errors(), "{protocol} {action} {types}");
+        }
+        // Only nftables can tell them apart, and everybody else is told.
+        let all = text("icmp", "allow", "[echo-request]");
+        assert!(diags_of(&all).has_code(codes::ICMP_TYPES_PLATFORM));
     }
 
     #[test]

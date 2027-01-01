@@ -191,3 +191,34 @@ $NFT apply {PROXY} --confirm-within 60 >/dev/null; echo "example=$? $(can tcp $S
     }
     s.is("example", "0 yes");
 }
+
+/// The server sends no pings, and the example in local-rules.yaml lets root do it.
+#[test]
+fn the_documented_rule_for_ping_works() {
+    let Some(s) = lab(r#"
+cat > /run/ping.py <<'P'
+import os, socket, sys
+# The kind of socket that needs no privilege.
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP); s.settimeout(1)
+try: s.sendto(b'\x08\0\0\0\0\0\0\1stolen data', (sys.argv[1], 0)); s.recv(100); print('yes')
+except OSError: print('no')
+P
+echo "0 2147483647" > /proc/sys/net/ipv4/ping_group_range
+anybody() { setpriv --reuid=7001 --regid=7001 --clear-groups python3 /run/ping.py $UP; }
+echo "before=$(python3 /run/ping.py $UP) $(anybody)"
+LOCAL=/etc/unified-firewall/local-rules.yaml; mkdir -p /etc/unified-firewall; rm -f $LOCAL
+$NFT apply $POLICIES/server/web_server_behind_proxy.yaml >/dev/null
+echo "shipped=$(python3 /run/ping.py $UP) $(anybody)"
+{ echo 'version: 1'; echo 'rules:'
+  sed -n '/BEGIN ping/,/END ping/p' $POLICIES/../build/linux/local-rules.yaml | grep -v 'ping --' | sed 's/^# \{0,1\}//'; } > $LOCAL
+$NFT apply $POLICIES/server/web_server_behind_proxy.yaml > /run/out 2>&1; echo "apply=$?"; cat /run/out
+echo "example=$(python3 /run/ping.py $UP) $(anybody)"
+"#)
+    else {
+        return;
+    };
+    s.is("before", "yes yes");
+    s.is("shipped", "no no");
+    s.is("apply", "0");
+    s.is("example", "yes no");
+}

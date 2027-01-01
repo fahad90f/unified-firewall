@@ -17,8 +17,8 @@ cp "$NETPROBE" /run/netprobe; chmod 755 /run/netprobe
 uid() { awk -F: -v u=$1 '$1==u {print $3}' /etc/passwd; }
 run_as() { u=$1; shift; setpriv --reuid=$(uid $u) --regid=$(uid $u) --clear-groups "$@"; }
 as_user() { if run_as $1 /run/netprobe talk ${4:-tcp} ${5:-$S} $2 $3; then echo yes; else echo no; fi; }
-for p in 22 80 5222; do inet "$NETPROBE" serve tcp 9.9.9.9 $p & done
-serve tcp 127.0.0.1 5432
+for p in 22 80 5222; do inet "$NETPROBE" serve tcp $UP $p & done
+serve tcp $LO 5432
 LOCAL=/etc/unified-firewall/local-rules.yaml
 mkdir -p /etc/unified-firewall; rm -f $LOCAL
 sleep 0.3
@@ -52,35 +52,6 @@ rules:
     user: [7002]
 P
 "#;
-
-#[test]
-fn the_database_cannot_connect_out_while_the_web_app_still_can() {
-    let Some(s) = lab(&format!(
-        r#"{HOST}{PER_USER}
-echo "before=$(as_user appdb 9.9.9.9 443) $(as_user webapp 9.9.9.9 80)"
-$NFT apply {PROXY} > /run/out; echo "apply=$?"
-echo "database=$(as_user appdb 9.9.9.9 443) $(as_user appdb 9.9.9.9 80) $(as_user appdb 1.1.1.1 53 udp)"
-echo "webapp=$(as_user webapp 9.9.9.9 443) $(as_user webapp 9.9.9.9 80) $(as_user webapp 1.1.1.1 53 udp)"
-echo "others=$(as_user chatbot 9.9.9.9 443) $(as_user chatbot 9.9.9.9 80) $(can tcp $S 9.9.9.9 443)"
-echo "on_this_host=$(as_user appdb 127.0.0.1 5432 tcp 127.0.0.1) $(as_user webapp 127.0.0.1 5432 tcp 127.0.0.1)"
-# A service of a user that may not connect out still answers whoever calls it.
-run_as appdb /run/netprobe serve tcp $S 80 & sleep 0.3
-echo "answers=$(reach tcp $CLOUDFLARE $S 80)"
-hits() {{ nft list table inet ufw | grep "comment \"$1\"" | sed -n 's/.*counter packets \([0-9]*\) .*/\1/p'; }}
-echo "counted=$([ "$(hits database-talks-to-nobody)" -ge 3 ] && echo yes || echo no)"
-"#
-    )) else {
-        return;
-    };
-    s.is("before", "yes yes");
-    s.is("apply", "0");
-    s.is("database", "no no no");
-    s.is("webapp", "yes no no");
-    s.is("others", "yes yes yes");
-    s.is("on_this_host", "yes yes");
-    s.is("answers", "yes");
-    s.is("counted", "yes");
-}
 
 /// The saved rules hold numbers. A name that cannot be looked up, which is common
 /// early at boot, would otherwise cost the host its whole ruleset.
@@ -206,4 +177,34 @@ echo "chatbot=$(as_user chatbot 9.9.9.9 80)"
     s.is("mysite", "yes no");
     s.is("chatbot", "yes");
     s.says("with rules of their own: mysite, postgres");
+}
+
+over_both_families! {
+fn the_database_cannot_connect_out_while_the_web_app_still_can(lab) {
+    let Some(s) = lab(&format!(
+        r#"{HOST}{PER_USER}
+echo "before=$(as_user appdb $UP 443) $(as_user webapp $UP 80)"
+$NFT apply {PROXY} > /run/out; echo "apply=$?"
+echo "database=$(as_user appdb $UP 443) $(as_user appdb $UP 80) $(as_user appdb $DNS 53 udp)"
+echo "webapp=$(as_user webapp $UP 443) $(as_user webapp $UP 80) $(as_user webapp $DNS 53 udp)"
+echo "others=$(as_user chatbot $UP 443) $(as_user chatbot $UP 80) $(can tcp $S $UP 443)"
+echo "on_this_host=$(as_user appdb $LO 5432 tcp $LO) $(as_user webapp $LO 5432 tcp $LO)"
+# A service of a user that may not connect out still answers whoever calls it.
+run_as appdb /run/netprobe serve tcp $S 80 & sleep 0.3
+echo "answers=$(reach tcp $CLOUDFLARE $S 80)"
+hits() {{ nft list table inet ufw | grep "comment \"$1\"" | sed -n 's/.*counter packets \([0-9]*\) .*/\1/p'; }}
+echo "counted=$([ "$(hits database-talks-to-nobody)" -ge 3 ] && echo yes || echo no)"
+"#
+    )) else {
+        return;
+    };
+    s.is("before", "yes yes");
+    s.is("apply", "0");
+    s.is("database", "no no no");
+    s.is("webapp", "yes no no");
+    s.is("others", "yes yes yes");
+    s.is("on_this_host", "yes yes");
+    s.is("answers", "yes");
+    s.is("counted", "yes");
+}
 }

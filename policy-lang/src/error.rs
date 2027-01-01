@@ -191,6 +191,8 @@ pub mod codes {
     /// which teaches operators to turn the flag off.
     pub const DPI_BUFFER_BUDGET: &str = "N0404";
     pub const RATE_LIMIT_PLATFORM: &str = "N0405";
+    /// `icmp_types:` in a policy that is not only for nftables.
+    pub const ICMP_TYPES_PLATFORM: &str = "N0406";
 }
 
 /// One diagnostic.

@@ -724,6 +724,9 @@ impl<'a> Parser<'a> {
                 "rate_limit" => rule.rate_limit = Some(self.parse_rate_limit(&k)),
                 "tags" => rule.tags = self.value_string_list(&k),
                 "user" => rule.users = Some((k.span, self.value_string_list(&k))),
+                "icmp_types" => {
+                    rule.icmp_types = Some((k.span, self.value_string_list(&k)));
+                }
                 _ => self.unknown_key(&k, RULE_KEYS, "a rule"),
             }
         }

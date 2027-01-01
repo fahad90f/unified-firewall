@@ -115,6 +115,7 @@ rules:
     schedule: {...}
     rate_limit: {...}             # connection-rate cap on an allow (Linux nft)
     user: [postgres]              # whose programs; outbound, Linux nft only (see below)
+    icmp_types: [echo-request]    # which ICMP messages an allow lets through (Linux nft)
     stateful: true                # keep a permitted flow permitted (see below)
     log: true
     tags: [baseline]
@@ -195,6 +196,28 @@ it is `meta skuid`. What to know about it:
 
 `ufw-nft learn` notes which user connects where and proposes such rules. It never
 blocks (`cli/tests/user_rules_netns.rs`).
+
+### ICMP by type
+
+```yaml
+  - id: allow-icmpv6-in
+    direction: inbound
+    action: allow
+    protocol: icmpv6              # or icmp
+    icmp_types: [packet-too-big, nd-neighbor-solicit, 128]
+```
+
+Without `icmp_types:` a rule for `icmp` or `icmpv6` is about every type, including
+redirects, which change where a host sends its traffic. The names are those of
+`nft`, and a number works too. A name can mean another number in the other
+protocol, so a rule needs one `protocol:`.
+
+It applies only to an `allow`. Like a rate limit, only nftables on Linux enforces
+it: the other backends allow every type, and the analyzer says so (`N0406`).
+
+Errors that belong to a connection this host permitted ("port unreachable", "too
+big") come in as part of it, and so does the answer to a ping. IPv6 neighbour and
+router discovery belongs to no connection and needs its rule in both directions.
 
 ### Endpoints
 
@@ -384,6 +407,8 @@ every consumer used in full would not be worth sharing.
 | `N0402` | Rules offloaded to the eBPF fast path |
 | `N0403` | A perimeter-crossing allow was lowered to `allow-inspect` |
 | `N0404` | Rules needing payload inspection, against the 32 KiB budget |
+| `N0405` | A rate limit, which only nftables on Linux enforces |
+| `N0406` | `icmp_types:`, which only nftables on Linux tells apart |
 
 `--deny-warnings` turns warnings into a nonzero exit, for CI. Notes never do:
 `N0404` fires on any policy that inspects payload at all, and making that fail

@@ -1484,6 +1484,10 @@ pub struct CompiledRule {
     /// and not the module wire, but unlike that it decides what matches, so the
     /// compiler refuses it for everything except nftables on Linux.
     pub users: Vec<String>,
+    /// The message types an ICMP or ICMPv6 `allow` is about; empty means all. Like
+    /// `rate_limit` it reaches the nftables artifact only, and elsewhere the rule
+    /// allows every type. A [`FlowContext`] does not know the type either.
+    pub icmp_types: Vec<u8>,
 }
 
 impl CompiledRule {
@@ -1511,6 +1515,7 @@ impl CompiledRule {
             tags: Vec::new(),
             rate_limit: None,
             users: Vec::new(),
+            icmp_types: Vec::new(),
         }
     }
 
@@ -1731,6 +1736,7 @@ impl CompiledRule {
             // not by the module, so a decoded rule never carries one.
             rate_limit: None,
             users: Vec::new(),
+            icmp_types: Vec::new(),
         })
     }
 
@@ -2105,6 +2111,10 @@ impl CompiledPolicy {
         for r in self.rules.iter().filter(|r| !r.users.is_empty()) {
             w.u32(r.id);
             r.users.iter().for_each(|u| w.string(u));
+        }
+        for r in self.rules.iter().filter(|r| !r.icmp_types.is_empty()) {
+            w.u32(r.id);
+            w.raw(&r.icmp_types);
         }
         w.raw(&self.ruleset_hash);
     }

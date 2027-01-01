@@ -184,45 +184,12 @@ cat > /run/syn.py <<'P'
 import socket,sys
 src,dst,times=sys.argv[1],sys.argv[2],int(sys.argv[3])
 for p in [int(x) for x in sys.argv[4:]]*times:
-    s=socket.socket(); s.setblocking(False); s.setsockopt(1,2,1); s.bind((src,0))
+    s=socket.socket(socket.AF_INET6 if ':' in src else socket.AF_INET); s.setblocking(False); s.setsockopt(1,2,1); s.bind((src,0))
     try: s.connect((dst,p))
     except OSError: pass
     s.close()
 P
 "#;
-
-/// What no rule names is dropped last, and used to be dropped without a trace:
-/// 6,000 connections to a closed port wrote 0 lines and had no counter.
-#[test]
-fn what_no_rule_names_is_counted_in_full_and_logged_in_part() {
-    let _turn = KERNEL_LOG.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(s) = lab(&format!(
-        r#"{MEASURE}{SYN}
-$NFT apply {SERVER} >/dev/null; count_logs
-nft 'table inet truth {{ chain i {{ type filter hook input priority -5; tcp dport 4444 counter; }}; chain o {{ type filter hook output priority -5; tcp dport 4445 counter; }}; }}'
-inet python3 /run/syn.py $VISITOR $S 6000 4444; IN=$(lines deny)
-python3 /run/syn.py $S 9.9.9.9 500 4445; OUT=$(( $(lines deny) - IN ))
-truth() {{ nft list chain inet truth $1 | sed -n 's/.*packets \([0-9]*\).*/\1/p'; }}
-echo "sent=$(( $(truth i) >= 6000 )) $(( $(truth o) >= 500 ))"
-echo "counted=$([ "$(hits blocked-by-default)" = $(( $(truth i) + $(truth o) )) ] && echo yes || echo "$(hits blocked-by-default) of $(truth i)+$(truth o)")"
-echo "logged=$([ $IN -ge 100 ] && [ $IN -le 150 ] && echo yes || echo $IN) $([ $OUT -ge 100 ] && [ $OUT -le 150 ] && echo yes || echo $OUT)"
-# A policy that says `log: false` is counted all the same.
-sed 's/^  log: true/  log: false/' {SERVER} > /run/quiet.yaml
-$NFT apply /run/quiet.yaml >/dev/null; count_logs
-inet python3 /run/syn.py $VISITOR $S 50 4444
-echo "quiet=$(lines deny) $(( $(hits blocked-by-default) >= 50 ))"
-# A policy that lets through what it does not name has no such rule.
-$NFT render $POLICIES/base/monitor_baseline.yaml | grep -c blocked-by-default | sed 's/^/open=/'
-"#
-    )) else {
-        return;
-    };
-    s.is("sent", "1 1");
-    s.is("counted", "yes");
-    s.is("logged", "yes yes");
-    s.is("quiet", "0 1");
-    s.is("open", "0");
-}
 
 /// The detector that reads the log finds a scan of ports that no rule names, and
 /// does not take a service that answers late for a scanner.
@@ -270,4 +237,64 @@ echo "counted=$(nft list chain inet ufw input | grep 'comment \"blocked-by-defau
     s.is("scan", "['port-scan']");
     s.is("late", "[] []");
     s.is("counted", "121");
+}
+
+#[test]
+fn a_port_scan_over_ipv6_is_detected() {
+    if !lab::kernel_log_is_readable() {
+        return;
+    }
+    let _turn = KERNEL_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = lab::lab6(&format!(
+        r#"{SYN}
+WHO=2001:db8:71:$(printf %x $(( $(date +%s) / 5 % 60000 + 1 )))::1
+ip -n internet addr add $WHO/128 dev net0 nodad
+$NFT apply {SERVER} >/dev/null
+inet python3 /run/syn.py $WHO $S 1 $(seq 8000 8040)
+$NFT dashboard 8787 >/dev/null 2>&1 & sleep ${{T:-1}}
+python3 -c "
+import urllib.request,json,ipaddress
+st=json.load(urllib.request.urlopen('http://127.0.0.1:8787/api/state'))
+# The kernel writes every zero of an IPv6 address.
+who=ipaddress.ip_address('$WHO').exploded
+print('scan='+str(sorted(a['kind'] for a in st['attacks'] if a['src']==who)))"
+"#
+    )) else {
+        return;
+    };
+    s.is("scan", "['port-scan']");
+}
+
+over_both_families! {
+/// What no rule names is dropped last, and used to be dropped without a trace:
+/// 6,000 connections to a closed port wrote 0 lines and had no counter.
+fn what_no_rule_names_is_counted_in_full_and_logged_in_part(lab) {
+    let _turn = KERNEL_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = lab(&format!(
+        r#"{MEASURE}{SYN}
+$NFT apply {SERVER} >/dev/null; count_logs
+nft 'table inet truth {{ chain i {{ type filter hook input priority -5; tcp dport 4444 counter; }}; chain o {{ type filter hook output priority -5; tcp dport 4445 counter; }}; }}'
+inet python3 /run/syn.py $VISITOR $S 6000 4444; IN=$(lines deny)
+python3 /run/syn.py $S $UP 500 4445; OUT=$(( $(lines deny) - IN ))
+truth() {{ nft list chain inet truth $1 | sed -n 's/.*packets \([0-9]*\).*/\1/p'; }}
+echo "sent=$(( $(truth i) >= 6000 )) $(( $(truth o) >= 500 ))"
+echo "counted=$([ "$(hits blocked-by-default)" = $(( $(truth i) + $(truth o) )) ] && echo yes || echo "$(hits blocked-by-default) of $(truth i)+$(truth o)")"
+echo "logged=$([ $IN -ge 100 ] && [ $IN -le 150 ] && echo yes || echo $IN) $([ $OUT -ge 100 ] && [ $OUT -le 150 ] && echo yes || echo $OUT)"
+# A policy that says `log: false` is counted all the same.
+sed 's/^  log: true/  log: false/' {SERVER} > /run/quiet.yaml
+$NFT apply /run/quiet.yaml >/dev/null; count_logs
+inet python3 /run/syn.py $VISITOR $S 50 4444
+echo "quiet=$(lines deny) $(( $(hits blocked-by-default) >= 50 ))"
+# A policy that lets through what it does not name has no such rule.
+$NFT render $POLICIES/base/monitor_baseline.yaml | grep -c blocked-by-default | sed 's/^/open=/'
+"#
+    )) else {
+        return;
+    };
+    s.is("sent", "1 1");
+    s.is("counted", "yes");
+    s.is("logged", "yes yes");
+    s.is("quiet", "0 1");
+    s.is("open", "0");
+}
 }

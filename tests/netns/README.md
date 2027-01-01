@@ -31,7 +31,8 @@ Run it locally as root:
 
 * **`lab.sh`** — gives a script a disposable server at 192.0.2.10 whose only link
   leads to a second namespace that plays the internet: a Cloudflare edge, a
-  direct visitor, the owner's SSH address, a DNS resolver. /etc, /run and
+  direct visitor, the owner's SSH address, a DNS resolver. All of them have an
+  IPv6 address as well. /etc, /run and
   /var/lib are private as well, so the real `ufw-nft` binary can be run in it.
 
 `cli/tests/lab/mod.rs` drives it from Rust. The tests need root, `nft`, `ip`,
@@ -41,6 +42,12 @@ Run it locally as root:
     UFW_NETNS_REQUIRE=1 cargo test -p ufw-cli --test log_volume_netns
     UFW_NETNS_REQUIRE=1 cargo test -p ufw-cli --test console_access_netns
 
-One test in `log_volume_netns` and one in `console_access_netns` read real kernel log lines back. They need
+A test inside `over_both_families!` runs twice: over IPv4 under its own name, and
+over IPv6 as `ipv6::<name>`. If the kernel has no IPv6, the second is skipped with a
+message, or fails if `UFW_NETNS_REQUIRE=1`, which CI sets. To see only those:
+
+    UFW_NETNS_REQUIRE=1 cargo test -p ufw-cli --test server_policy_netns ipv6
+
+Two tests in `log_volume_netns` and one in `console_access_netns` read real kernel log lines back. They need
 `net.netfilter.nf_log_all_netns=1`, which lets every namespace write to the
 machine's kernel log: set it on a disposable machine, and set it back.

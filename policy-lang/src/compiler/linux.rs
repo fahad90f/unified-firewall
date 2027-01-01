@@ -531,6 +531,10 @@ fn emit_json(policy: &CompiledPolicy, ordered: &[CompiledRule], offloaded: &[u32
         if !r.users.is_empty() {
             w.str_array_field("users", r.users.iter().map(|s| s.as_str()));
         }
+        if !r.icmp_types.is_empty() {
+            let types: Vec<String> = r.icmp_types.iter().map(u8::to_string).collect();
+            w.str_array_field("icmp_types", types.iter().map(|s| s.as_str()));
+        }
         w.end_object();
     }
     w.end_array();
@@ -1183,6 +1187,14 @@ fn nft_rule(
         }
         if let Some(n) = r.protocol.number() {
             parts.push(format!("meta l4proto {n}"));
+        }
+        if !r.icmp_types.is_empty() {
+            let types: Vec<String> = r.icmp_types.iter().map(u8::to_string).collect();
+            let field = match fam {
+                Fam::V4 => "icmp type",
+                Fam::V6 => "icmpv6 type",
+            };
+            parts.push(format!("{field} {{ {} }}", types.join(", ")));
         }
         parts.extend(src);
         parts.extend(dst);
@@ -2172,6 +2184,19 @@ mod tests {
         // An alert is observation, not a verdict; evaluation continues.
         assert!(!nft.contains("ufw#alert#watch-db \" accept"));
         assert!(!nft.contains("ufw#alert#watch-db \" drop"));
+    }
+
+    #[test]
+    fn icmp_types_are_compared_in_the_field_of_their_family() {
+        let mut v4 = CompiledRule::new(1, "v4", Layer::Packet, Action::Allow);
+        v4.protocol = Protocol::Icmp;
+        v4.icmp_types = vec![3, 8];
+        let mut v6 = CompiledRule::new(2, "v6", Layer::Packet, Action::Allow);
+        v6.protocol = Protocol::IcmpV6;
+        v6.icmp_types = vec![2];
+        let nft = nft_artifact(&build(vec![v4, v6]));
+        assert!(nft.contains("meta l4proto 1 icmp type { 3, 8 } accept comment \"v4\""));
+        assert!(nft.contains("meta l4proto 58 icmpv6 type { 2 } accept comment \"v6\""));
     }
 
     #[test]

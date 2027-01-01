@@ -50,6 +50,31 @@ version: 1
 #     user: [root]        # who runs the deploy; without this line, every program
 # END git ---------------------------------------------------------------------
 
+# --- Ping from this server ----------------------------------------------------
+#
+# web_server_behind_proxy answers pings and sends none. A ping can carry data out,
+# and every program may send one. With these rules only root can:
+#
+# BEGIN ping ------------------------------------------------------------------
+#   - id: allow-ping-out
+#     priority: 240
+#     layer: packet
+#     direction: outbound
+#     action: allow
+#     protocol: icmp
+#     icmp_types: [echo-request]
+#     user: [root]
+#
+#   - id: allow-ping-out-ipv6
+#     priority: 241
+#     layer: packet
+#     direction: outbound
+#     action: allow
+#     protocol: icmpv6
+#     icmp_types: [echo-request]
+#     user: [root]
+# END ping --------------------------------------------------------------------
+
 # --- What each program may reach ----------------------------------------------
 #
 # web_server_behind_proxy lets every program on this server connect to any address

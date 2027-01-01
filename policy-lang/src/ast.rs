@@ -151,6 +151,8 @@ pub struct Rule {
     pub tags: Vec<Spanned<String>>,
     /// `user:`. An empty list that was written is a mistake, not "everybody".
     pub users: Option<(Span, Vec<Spanned<String>>)>,
+    /// `icmp_types:`, for which the same is true.
+    pub icmp_types: Option<(Span, Vec<Spanned<String>>)>,
 }
 
 /// One side of a rule's network scope.
@@ -381,6 +383,10 @@ pub fn retarget_spans(doc: &mut PolicyDocument, to: Span) {
             one(span, to);
             list(users, to);
         }
+        if let Some((span, types)) = &mut r.icmp_types {
+            one(span, to);
+            list(types, to);
+        }
         if let Some(rl) = &mut r.rate_limit {
             one(&mut rl.span, to);
             scalar(&mut rl.rate, to);
@@ -430,6 +436,7 @@ pub const RULE_KEYS: &[&str] = &[
     "rate_limit",
     "tags",
     "user",
+    "icmp_types",
 ];
 
 pub const ENDPOINT_KEYS: &[&str] = &["addresses", "zones", "zone", "ports", "negate"];
