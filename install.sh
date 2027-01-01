@@ -48,6 +48,7 @@
 
 set -eu
 
+HERE="$(cd "$(dirname "$0")" && pwd)"
 VERSION="${VERSION:-$(sh "$HERE/build/linux/version.sh")}"
 PREFIX="${PREFIX:-/usr/local}"
 BIN="$PREFIX/bin"
@@ -64,7 +65,6 @@ RUN_DIR="/run/unified-firewall"
 KSRC="/usr/src/unified-firewall-$VERSION"
 SERVICES="ufw-license-check.timer ufw-license-check.service ufw-nft.service ufw-waf.service ufw-daemon.service firewall-policy.service"
 PROGRAMS="firewall ufw-nft ufwctl ufw-daemon ufw-waf"
-HERE="$(cd "$(dirname "$0")" && pwd)"
 
 have_systemd() { [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; }
 
