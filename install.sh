@@ -48,7 +48,8 @@
 
 set -eu
 
-VERSION="${VERSION:-0.1.2}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+VERSION="${VERSION:-$(sh "$HERE/build/linux/version.sh")}"
 PREFIX="${PREFIX:-/usr/local}"
 BIN="$PREFIX/bin"
 ETC="/etc/unified-firewall"
@@ -62,9 +63,8 @@ STATE_DIR="/var/lib/unified-firewall"
 LOG_DIR="/var/log/unified-firewall"
 RUN_DIR="/run/unified-firewall"
 KSRC="/usr/src/unified-firewall-$VERSION"
-SERVICES="ufw-license-check.timer ufw-license-check.service ufw-nft.service ufw-waf.service ufw-daemon.service firewall-policy.service"
+SERVICES="ufw-alerts.timer ufw-alerts.service ufw-cloudflare.timer ufw-cloudflare.service ufw-license-check.timer ufw-license-check.service ufw-nft.service ufw-waf.service ufw-daemon.service firewall-policy.service"
 PROGRAMS="firewall ufw-nft ufwctl ufw-daemon ufw-waf"
-HERE="$(cd "$(dirname "$0")" && pwd)"
 
 have_systemd() { [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; }
 
@@ -101,7 +101,8 @@ if [ "${1:-}" = "--uninstall" ]; then
         done
     fi
     rm -f "$STATE_DIR/ufw-nft-state.json" "$STATE_DIR/ufw-nft.lock" \
-          "$STATE_DIR/ufw-daemon-status.json" "$STATE_DIR/ufw-waf-status.json"
+          "$STATE_DIR/ufw-daemon-status.json" "$STATE_DIR/ufw-waf-status.json" \
+          "$STATE_DIR/cloudflare-ips.conf" "$STATE_DIR/alerts-state.json"
     # The kernel module of any version, unless a .deb owns it.
     for src in /usr/src/unified-firewall-*; do
         [ -d "$src" ] || continue
@@ -176,19 +177,15 @@ install -m 0755 "$HERE/build/linux/firewall.sh"   "$BIN/firewall"
 
 echo "==> installing policies and signatures under $ETC"
 install -d "$POLICY_DST" "$SIG_DST" "$DAEMON_POLICY" "$STATE_DIR"
-# Shipped files are replaced. One that you have edited is kept next to the new
-# one, as <name>.old: your SSH port may be in there.
-replace_tree() {
-    ( cd "$1" && find . -type f ) | while read -r f; do
-        if [ -f "$2/$f" ] && ! cmp -s "$1/$f" "$2/$f"; then
-            cp -p "$2/$f" "$2/$f.old"
-            echo "    ${2}/${f#./} has changed; the earlier one is now ${f##*/}.old"
-        fi
-        install -D -m 0644 "$1/$f" "$2/$f"
-    done
-}
-replace_tree "$HERE/policies" "$POLICY_DST"
-replace_tree "$HERE/sig-rules" "$SIG_DST"
+# A shipped file that you have edited stays as it is, and the new version is put
+# next to it, as <name>.new: your SSH port may be in there.
+for tree in policies sig-rules; do
+    sh "$HERE/build/linux/place-files.sh" "$HERE/$tree" "$ETC/$tree" \
+        "$STATE_DIR/shipped-$tree.sha256" "$HERE/build/linux/shipped-before.sha256"
+done
+# What only this server needs. Yours from the first day on; never written again.
+[ -e "$ETC/local-rules.yaml" ] || \
+    install -m 0644 "$HERE/build/linux/local-rules.yaml" "$ETC/local-rules.yaml"
 # The daemon loads exactly one policy from its own directory (no ambiguity with
 # the full policy tree the CLI browses).
 install -m 0644 "$HERE/policies/base/monitor_baseline.yaml" "$DAEMON_POLICY/monitor_baseline.yaml"
@@ -244,6 +241,7 @@ if [ ! -s "$ETC/console-token" ]; then
 fi
 [ -e "$ETC/never-block.conf" ] || \
     install -m 0644 "$HERE/build/linux/never-block.conf" "$ETC/never-block.conf"
+[ -e "$ETC/alerts.conf" ] || install -m 0644 "$HERE/build/linux/alerts.conf" "$ETC/alerts.conf"
 WAF_NEW=0
 [ -e "$ETC/waf.toml" ] || {
     WAF_NEW=1
@@ -336,6 +334,12 @@ if have_systemd; then
     # is only armed below when $LICENSE_CONF exists).
     install -m 0644 "$HERE/build/linux/ufw-license-check.service" "$UNIT_DIR/ufw-license-check.service"
     install -m 0644 "$HERE/build/linux/ufw-license-check.timer"   "$UNIT_DIR/ufw-license-check.timer"
+    # Keeps the list of Cloudflare's addresses current. Off until you want it.
+    install -m 0644 "$HERE/build/linux/ufw-cloudflare.service" "$UNIT_DIR/ufw-cloudflare.service"
+    install -m 0644 "$HERE/build/linux/ufw-cloudflare.timer"   "$UNIT_DIR/ufw-cloudflare.timer"
+    # Reports to a webhook. Off until you have set one.
+    install -m 0644 "$HERE/build/linux/ufw-alerts.service" "$UNIT_DIR/ufw-alerts.service"
+    install -m 0644 "$HERE/build/linux/ufw-alerts.timer"   "$UNIT_DIR/ufw-alerts.timer"
     systemctl daemon-reload || true
     # Order matters: load the ruleset first (records state for the dashboard and
     # for future boots), then the observers, then the console. `enable --now`

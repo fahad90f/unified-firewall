@@ -266,6 +266,15 @@ impl Automaton {
         })
     }
 
+    /// One that looks for nothing. For a set that is beyond the limits: whoever
+    /// does not find a pattern in [`Automaton::patterns`] searches for it itself.
+    pub fn empty() -> Self {
+        Automaton {
+            patterns: Vec::new(),
+            tries: Vec::new(),
+        }
+    }
+
     pub fn patterns(&self) -> &[Pattern] {
         &self.patterns
     }

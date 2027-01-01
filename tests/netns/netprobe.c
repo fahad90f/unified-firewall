@@ -43,6 +43,8 @@
  *                          first packet and drops the rest completes nothing
  *                          here, and that is a real way to lock an owner out.
  *
+ * Addresses of `serve` and `talk` are IPv4 or IPv6.
+ *
  * Exit codes are the whole interface; it prints nothing on success.
  */
 #include <arpa/inet.h>
@@ -108,25 +110,37 @@ static int probe_connect(int port) {
     return soerr == 0 ? 0 : 1;
 }
 
-static int fill(struct sockaddr_in *a, const char *ip, int port) {
+/* An IPv4 or IPv6 address, whichever `ip` is. Returns its length, 0 if neither. */
+static socklen_t fill(struct sockaddr_storage *a, const char *ip, int port) {
+    struct sockaddr_in *v4 = (struct sockaddr_in *)a;
+    struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)a;
     memset(a, 0, sizeof *a);
-    a->sin_family = AF_INET;
-    a->sin_port = htons((unsigned short)port);
-    return inet_pton(AF_INET, ip, &a->sin_addr) == 1 ? 0 : -1;
+    if (inet_pton(AF_INET, ip, &v4->sin_addr) == 1) {
+        v4->sin_family = AF_INET;
+        v4->sin_port = htons((unsigned short)port);
+        return sizeof *v4;
+    }
+    if (inet_pton(AF_INET6, ip, &v6->sin6_addr) == 1) {
+        v6->sin6_family = AF_INET6;
+        v6->sin6_port = htons((unsigned short)port);
+        return sizeof *v6;
+    }
+    return 0;
 }
 
 static int serve(int tcp, const char *ip, int port) {
-    struct sockaddr_in a;
+    struct sockaddr_storage a;
     char buf[65536];
     int one = 1;
-    if (fill(&a, ip, port) != 0) return 64;
-    int s = socket(AF_INET, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
+    socklen_t size = fill(&a, ip, port);
+    if (size == 0) return 64;
+    int s = socket(a.ss_family, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
     if (s < 0) return 2;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) return 3;
+    if (bind(s, (struct sockaddr *)&a, size) != 0) return 3;
     if (!tcp) {
         for (;;) {
-            struct sockaddr_in peer;
+            struct sockaddr_storage peer;
             socklen_t len = sizeof peer;
             ssize_t n = recvfrom(s, buf, sizeof buf, 0, (struct sockaddr *)&peer, &len);
             if (n > 0) (void)!sendto(s, buf, (size_t)n, 0, (struct sockaddr *)&peer, len);
@@ -149,18 +163,19 @@ static int serve(int tcp, const char *ip, int port) {
 
 /* Several request/reply rounds, each with a deadline. 0 = all answered. */
 static int talk(int tcp, const char *src, const char *dst, int port, int sport) {
-    struct sockaddr_in a, b;
+    struct sockaddr_storage a, b;
     char buf[1000];
     int one = 1;
     struct timeval tv = {.tv_sec = 1, .tv_usec = 0};
-    if (fill(&a, src, sport) != 0 || fill(&b, dst, port) != 0) return 64;
-    int s = socket(AF_INET, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
+    socklen_t size = fill(&a, src, sport);
+    if (size == 0 || fill(&b, dst, port) != size) return 64;
+    int s = socket(a.ss_family, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
     if (s < 0) return 2;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv); /* bounds connect too */
-    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) return 3;
-    if (connect(s, (struct sockaddr *)&b, sizeof b) != 0) return 1;
+    if (bind(s, (struct sockaddr *)&a, size) != 0) return 3;
+    if (connect(s, (struct sockaddr *)&b, size) != 0) return 1;
     memset(buf, 'x', sizeof buf);
     for (int round = 0; round < 4; round++) {
         if (send(s, buf, sizeof buf, MSG_NOSIGNAL) != (ssize_t)sizeof buf) return 1;

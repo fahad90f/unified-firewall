@@ -139,6 +139,11 @@ pub fn load(config: &PolicyConfig) -> Result<LoadedPolicy, LoadError> {
     let options = CompileOptions {
         deny_warnings: config.deny_warnings,
         verify_equivalence: config.verify_equivalence,
+        cloudflare: {
+            let updated = std::fs::read_to_string(ufw_shared::cloudflare::UPDATED).ok();
+            let (list, _) = ufw_shared::cloudflare::List::current(updated.as_deref());
+            Some(list.ranges)
+        },
         ..Default::default()
     };
 

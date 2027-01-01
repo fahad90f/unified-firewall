@@ -38,7 +38,7 @@ application-layer detection, and the `web_server.yaml` policy wires it into the
 inbound IPS.
 
 It is still **not a full WAF**, and the difference is worth being precise about:
-no request normalization, no OWASP Core Rule Set depth, no virtual patching or
+no OWASP Core Rule Set depth, no virtual patching or
 bot management — and, the load-bearing limit, **no TLS termination**. The DPI
 engine inspects bytes on the wire, so it sees **plaintext HTTP**, not the
 encrypted payload of an HTTPS connection.
@@ -101,8 +101,9 @@ reload Caddy before you stop the WAF.
 
 **The visitor's address.** `CF-Connecting-IP` and `X-Forwarded-For` can be written
 by anybody, so they are believed only when they come from an address in
-`trusted_proxies`. The shipped list has loopback, for Caddy, and Cloudflare's
-ranges. From anybody else these headers are removed before your application sees
+`trusted_proxies`. The shipped list has loopback, for Caddy, and `cloudflare-ips`,
+which stands for Cloudflare's ranges. When `firewall cloudflare update` has fetched
+new ones, the WAF uses them within seconds, without a restart. From anybody else these headers are removed before your application sees
 them. Your application gets `X-Forwarded-For` with one more entry than before,
 `127.0.0.1`; in Express, `app.set("trust proxy", ["loopback", …Cloudflare's
 ranges])` handles that, and a fixed number of hops has to be one higher.
@@ -115,13 +116,38 @@ ranges])` handles that, and a fixed number of hops has to be one higher.
 - The headers and the first 64 KB of the body are inspected before the application
   hears of the request. The rest of an upload, and every response, is passed on as
   it arrives. Server-sent events and WebSockets work.
+- Everything is read the way the application will read it: JSON strings with their
+  escapes resolved, bodies compressed with gzip, deflate or Brotli unpacked, URL
+  encoding undone up to five times. Unpacking stops at the limit below, so a small
+  request cannot make the WAF unpack gigabytes. The application still gets the
+  request exactly as it was sent.
+- The fields of an upload form are inspected also when they come after a large
+  file. If one is an attack, the connection to the application is cut before the
+  request is complete, and the visitor gets a 403.
+- A form or JSON longer than `inspect_form_kilobytes` (64 unless you set it) is
+  passed on and reported, or refused with 413 if you set
+  `uninspected_forms = "refuse"`. The same goes for one that cannot be read, with
+  415. File uploads are not affected.
+- It can limit how often one visitor may ask for a path, and refuse a visitor for
+  some minutes after repeated attacks: `rate_limits` and
+  `block_visitor_after_attacks` in `waf.toml`, both off. The visitor is the address
+  found as described above, for IPv6 the whole /64. The answer is a 429 or a 403
+  from the WAF. Nothing goes into the firewall's rules, because there the address
+  would be Cloudflare's or Caddy's. A request that does not say which visitor it is
+  from is not counted, since that limit would be one for everybody. Attempts from
+  many addresses at once are not recognised as one attack.
 - 1024 connections at the same time, 10 seconds for the headers. Both can be
   changed in `waf.toml`.
 
 **What it does not see**
 
-- the contents of uploaded files, and anything after the first 64 KB of a body;
-- compressed request bodies, JSON escapes such as `\u0027`, and WebSocket messages;
+- the contents of uploaded files, and WebSocket messages;
+- what comes after the limit in a form or JSON, unless you let it refuse those, and
+  after the first 64 KB in any other kind of body;
+- encodings it does not know: Base64 inside a value, zstd, UTF-16;
+- a command that follows ordinary text (`name; id`). It looks for values that
+  *begin* with one, or with a number and then one, because the rest is also what
+  administrators write;
 - attacks that no signature describes. It is a *signature* WAF without the depth
   of the OWASP Core Rule Set and without bot management: something to have beside
   an edge WAF, not instead of one.
@@ -132,7 +158,8 @@ in plaintext.
 
 The engine is [`daemon/src/waf.rs`](../../daemon/src/waf.rs), the proxy
 [`daemon/src/waf_proxy.rs`](../../daemon/src/waf_proxy.rs). The tests are in
-[`daemon/tests/waf_proxy.rs`](../../daemon/tests/waf_proxy.rs); they use a small
+[`daemon/tests/waf_proxy.rs`](../../daemon/tests/waf_proxy.rs) and
+[`daemon/tests/waf_disguise.rs`](../../daemon/tests/waf_disguise.rs); they use a small
 application of their own. The Caddy configuration above was tried by hand with
 Caddy 2.6.2 and Node 22, CI does not repeat that.
 

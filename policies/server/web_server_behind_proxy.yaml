@@ -11,8 +11,8 @@
 #
 #   in    80 and 443, only from Cloudflare's address ranges
 #         SSH (22) from anywhere, at most 10 new connections a minute per address
-#         ping
-#   out   DNS, NTP, HTTPS, and HTTP (package mirrors)
+#         ping, and the network's own messages that a server needs
+#   out   DNS, NTP, HTTPS, and HTTP (package mirrors); no ping
 #   both  everything on the loopback interface, and replies to all of the above
 #
 # Everything else is dropped. PostgreSQL, Redis and the applications' own ports
@@ -20,11 +20,17 @@
 #
 # Before you apply it:
 #
-#   * SSH on another port, or through a VPN? Change `ssh` below. `apply` checks
-#     the logins that are open right now and refuses to cut one off, and it runs
-#     this policy on trial until you type `ufw-nft confirm`.
+#   * Put what only your server needs in /etc/unified-firewall/local-rules.yaml,
+#     not in this file: an upgrade may bring a new version of this one.
+#   * SSH on another port? Set the group `ssh` there. `apply` checks the logins
+#     that are open right now and refuses to cut one off, and it runs this policy
+#     on trial until you type `ufw-nft confirm`.
+#   * Do deploys fetch the code with git over SSH (git@github.com)? This policy
+#     stops that. `ufw-nft check <this file> --git-in /srv` tells you, and the
+#     rule for it is ready in local-rules.yaml.
 #   * Does the site send mail, or talk to a database on another host? Add an
-#     outbound rule for it, or it will be dropped.
+#     outbound rule for it, or it will be dropped. `check` lists the connections
+#     that are open right now and would be stopped.
 #   * A visitor who bypasses Cloudflare is dropped, and so is an uptime check
 #     that connects to the server's own address.
 #   * Another firewall on the host (the distribution's ufw, fail2ban, Docker)
@@ -45,33 +51,12 @@ defaults:
   stateful: true
 
 address_groups:
-  # Cloudflare's published ranges, as returned by its API (GET /ips) on
-  # 2026-12-31. They change rarely, but they do change: compare them with
-  # https://www.cloudflare.com/ips/ now and then. A missing range shows up as
-  # some visitors getting error 522. For another proxy, put its ranges here.
-  proxy:
-    - 173.245.48.0/20
-    - 103.21.244.0/22
-    - 103.22.200.0/22
-    - 103.31.4.0/22
-    - 141.101.64.0/18
-    - 108.162.192.0/18
-    - 190.93.240.0/20
-    - 188.114.96.0/20
-    - 197.234.240.0/22
-    - 198.41.128.0/17
-    - 162.158.0.0/15
-    - 104.16.0.0/13
-    - 104.24.0.0/14
-    - 172.64.0.0/13
-    - 131.0.72.0/22
-    - 2400:cb00::/32
-    - 2606:4700::/32
-    - 2803:f800::/32
-    - 2405:b500::/32
-    - 2405:8100::/32
-    - 2a06:98c0::/29
-    - 2c0f:f248::/32
+  # Cloudflare's published ranges. They are not written down here: this is the one
+  # list that the WAF and the console use too, and `ufw-nft cloudflare update`
+  # brings it up to date. The timer that does so every day is off until you turn it
+  # on. An old list shows up as some visitors getting error 522. For another proxy,
+  # put its ranges here instead.
+  proxy: [cloudflare-ips]
 
 port_groups:
   web: [80, 443]
@@ -97,19 +82,55 @@ rules:
     action: allow
     interfaces: [lo]
 
-  # Path-MTU discovery and, on IPv6, finding the router. Without them
-  # connections stall on large packets, or IPv6 stops working altogether.
-  - id: allow-icmp
+  # ICMP, type by type. "Unreachable" and "too big" tell the server to send smaller
+  # packets; without them connections stall. Left out are redirects, which let
+  # somebody on the same network change where the server sends its traffic, and
+  # everything that only tells a stranger about the server.
+  - id: allow-icmp-in
+    description: "Ping, and word of packets that did not arrive"
     priority: 20
     layer: packet
+    direction: inbound
     action: allow
     protocol: icmp
+    icmp_types: [echo-request, destination-unreachable, time-exceeded, parameter-problem]
 
-  - id: allow-icmpv6
+  # IPv6 does not work at all without some of these: it finds the router and the
+  # neighbours on its network with them, again every few minutes.
+  - id: allow-icmpv6-in
+    description: "The same for IPv6, and finding the router and the neighbours"
     priority: 21
     layer: packet
+    direction: inbound
     action: allow
     protocol: icmpv6
+    icmp_types:
+      - echo-request
+      - destination-unreachable
+      - packet-too-big
+      - time-exceeded
+      - parameter-problem
+      - nd-router-advert
+      - nd-neighbor-solicit
+      - nd-neighbor-advert
+      - mld-listener-query
+
+  # What the server answers goes out as a reply. It does not ping others: a ping can
+  # carry data, and every program may send one. local-rules.yaml has a rule for it.
+  - id: allow-icmpv6-out
+    description: "Finding the router and the neighbours"
+    priority: 22
+    layer: packet
+    direction: outbound
+    action: allow
+    protocol: icmpv6
+    icmp_types:
+      - nd-router-solicit
+      - nd-neighbor-solicit
+      - nd-neighbor-advert
+      - mld-listener-report
+      - mld-listener-done
+      - mld2-listener-report
 
   # Address renewal, for hosts that get theirs from DHCP.
   - id: allow-dhcp-client

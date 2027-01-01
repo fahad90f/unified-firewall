@@ -71,10 +71,48 @@ impl Seen {
     }
 }
 
+/// How a test reaches the pretend server: [`lab`] or [`lab6`].
+pub type Lab = fn(&str) -> Option<Seen>;
+
 /// Run `script` on the pretend server. `None` means the lab cannot run here.
 #[track_caller]
 pub fn lab(script: &str) -> Option<Seen> {
-    let probe = match netprobe() {
+    run(script, false)
+}
+
+/// The same, where `$S`, `$VISITOR` and the others are IPv6 addresses.
+#[track_caller]
+pub fn lab6(script: &str) -> Option<Seen> {
+    run(script, true)
+}
+
+/// Every test in here once over IPv4, under its own name, and once over IPv6, in
+/// `ipv6::`. What works for one family and not for the other is how a server ends
+/// up open, or unreachable, for half of its visitors.
+#[macro_export]
+macro_rules! over_both_families {
+    ($($(#[$doc:meta])* fn $name:ident($lab:ident) $body:block)*) => {
+        mod both {
+            #[allow(unused_imports)]
+            use super::*;
+            $($(#[$doc])* pub fn $name($lab: lab::Lab) $body)*
+        }
+        $(#[test] fn $name() { both::$name(lab::lab) })*
+        mod ipv6 {
+            use super::{both, lab};
+            $(#[test] fn $name() { both::$name(lab::lab6) })*
+        }
+    };
+}
+
+#[track_caller]
+fn run(script: &str, v6: bool) -> Option<Seen> {
+    let has_v6 = || std::path::Path::new("/proc/net/if_inet6").exists();
+    let ready = match netprobe() {
+        Ok(_) if v6 && !has_v6() => Err("this kernel has no IPv6".to_string()),
+        other => other.clone(),
+    };
+    let probe = match ready {
         Ok(p) => p,
         Err(why) => {
             if std::env::var("UFW_NETNS_REQUIRE").as_deref() == Ok("1") {
@@ -90,12 +128,14 @@ pub fn lab(script: &str) -> Option<Seen> {
         std::process::id(),
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    std::fs::write(&file, format!("{PRELUDE}\n{script}")).unwrap();
+    let who = if v6 { OVER_IPV6 } else { OVER_IPV4 };
+    std::fs::write(&file, format!("{who}{PRELUDE}\n{script}")).unwrap();
     // A lab that hangs is a failure, soon.
     let out = Command::new("timeout")
         .args(["--kill-after=5", "60"])
         .arg(repo().join("tests/netns/lab.sh"))
-        .arg(probe)
+        .arg(&probe)
+        .env("UFW_LAB_V6", if v6 { "1" } else { "0" })
         .arg(&file)
         // Whichever of them the crate under test builds.
         .env(
@@ -105,6 +145,10 @@ pub fn lab(script: &str) -> Option<Seen> {
         .env(
             "UFWD",
             option_env!("CARGO_BIN_EXE_ufwd").unwrap_or_default(),
+        )
+        .env(
+            "WAF",
+            option_env!("CARGO_BIN_EXE_ufw-waf").unwrap_or_default(),
         )
         .env("POLICIES", repo().join("policies"))
         .env_remove("SSH_CONNECTION")
@@ -130,19 +174,27 @@ pub fn lab(script: &str) -> Option<Seen> {
     Some(Seen { values, all })
 }
 
+const OVER_IPV4: &str = "
+S=192.0.2.10; CLOUDFLARE=173.245.48.10; VISITOR=203.0.113.50; OWNER=198.51.100.7
+DNS=1.1.1.1; UP=9.9.9.9; LO=127.0.0.1; FAMILY=2
+";
+const OVER_IPV6: &str = "
+S=2001:db8::10; CLOUDFLARE=2400:cb00::10; VISITOR=2001:db8:50::50; OWNER=2001:db8:7::7
+DNS=2606:4700:4700::1111; UP=2620:fe::9; LO=::1; FAMILY=10
+";
+
 /// Services on the pretend server and on the internet, and short names for the
 /// questions the tests ask.
 const PRELUDE: &str = r#"
-S=192.0.2.10; CLOUDFLARE=173.245.48.10; VISITOR=203.0.113.50; OWNER=198.51.100.7
 for p in 22 80 443 5432; do serve tcp $S $p; done
-serve tcp 127.0.0.1 5432
-inet "$NETPROBE" serve udp 1.1.1.1 53 &
-inet "$NETPROBE" serve udp 9.9.9.9 123 &
-inet "$NETPROBE" serve tcp 9.9.9.9 443 &
+serve tcp $LO 5432
+inet "$NETPROBE" serve udp $DNS 53 &
+inet "$NETPROBE" serve udp $UP 123 &
+inet "$NETPROBE" serve tcp $UP 443 &
 sleep 0.3
 # A real sshd on the pretend server, and `login <cmd>` to run a command over it.
 real_sshd() {
-  pkill -f 'serve tcp 192.0.2.10 22'; sleep 0.2
+  pkill -f "serve tcp $S 22"; sleep 0.2
   mkdir -p /run/sshd /run/k; chmod 700 /run/k
   ssh-keygen -q -t ed25519 -N '' -f /run/k/host; ssh-keygen -q -t ed25519 -N '' -f /run/k/me
   cp /run/k/me.pub /run/k/authorized; chmod 600 /run/k/authorized

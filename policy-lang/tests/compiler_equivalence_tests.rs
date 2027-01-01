@@ -167,6 +167,7 @@ fn allow_inspect_overriding_across_layers_is_equivalent() {
         }),
         interface: None,
         minute_of_week: None,
+        user: None,
     };
     let ctx = scenario.context(&policy.network_profile);
     assert_eq!(policy.evaluate(&ctx).decision, Decision::Deny);

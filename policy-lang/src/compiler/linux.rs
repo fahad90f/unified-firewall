@@ -353,6 +353,10 @@ fn emit_module_header(policy: &CompiledPolicy, ordered: &[CompiledRule]) -> Stri
         ordered.len()
     );
     s.push_str("#pragma once\n\n#include \"policy_structs.h\"\n\n");
+    if ordered.iter().any(|r| !r.users.is_empty()) {
+        // Without its `user:` a rule would mean everybody.
+        s.push_str("#error \"this policy has `user:` rules, which only nftables can enforce\"\n\n");
+    }
     let _ = writeln!(
         s,
         "#define UFW_ABI_REVISION_EXPECTED {}",
@@ -524,6 +528,13 @@ fn emit_json(policy: &CompiledPolicy, ordered: &[CompiledRule], offloaded: &[u32
         w.bool_field("needs_dpi", r.dpi.is_some());
         w.bool_field("log", r.log);
         w.str_array_field("tags", r.tags.iter().map(|s| s.as_str()));
+        if !r.users.is_empty() {
+            w.str_array_field("users", r.users.iter().map(|s| s.as_str()));
+        }
+        if !r.icmp_types.is_empty() {
+            let types: Vec<String> = r.icmp_types.iter().map(u8::to_string).collect();
+            w.str_array_field("icmp_types", types.iter().map(|s| s.as_str()));
+        }
         w.end_object();
     }
     w.end_array();
@@ -632,6 +643,9 @@ fn emit_nftables(policy: &CompiledPolicy, ordered: &[CompiledRule], mode: NftMod
                 provisional.push(r.layer);
             }
         }
+        if policy.default_action == Decision::Deny {
+            s.push_str(&blocked_by_default(policy, dir));
+        }
         s.push_str("    }\n");
 
         // Packet-only: `allow-inspect` permits a flow unless a *later stage*
@@ -669,6 +683,36 @@ fn emit_nftables(policy: &CompiledPolicy, ordered: &[CompiledRule], mode: NftMod
 /// The name carried by the line that admits replies and later packets of flows
 /// the policy already allowed. Shown in the console and in `status`.
 pub const REPLIES_RULE: &str = "replies-to-allowed-flows";
+
+/// The name carried by the lines at the end of a default-deny chain.
+pub const DEFAULT_RULE: &str = "blocked-by-default";
+
+/// What happens to a packet that no rule of a default-deny policy names.
+///
+/// The chain's own `policy drop` does the same, and stays. But it neither counts
+/// nor logs, so that whoever scans a server, or what a program here is not
+/// allowed to reach, was seen by nobody.
+///
+/// Packets that are an answer (ACK or RST) are counted and not logged. They
+/// belong to a connection that this host has forgotten, or never had. An upstream
+/// that is slow to hang up sends them to one port after the other, and in the log
+/// that is what a port scan looks like.
+fn blocked_by_default(policy: &CompiledPolicy, dir: Direction) -> String {
+    let drop = format!("drop comment \"{DEFAULT_RULE}\"\n");
+    let mut s = String::from("        # everything that no rule above names\n");
+    if policy.log_default {
+        let _ = write!(s, "        tcp flags & (ack | rst) != 0x0 {drop}");
+        for fam in [Fam::V4, Fam::V6] {
+            let _ = writeln!(
+                s,
+                "        {}",
+                log_line("deny", DEFAULT_RULE, dir, fam, &[])
+            );
+        }
+    }
+    let _ = write!(s, "        {drop}");
+    s
+}
 
 /// Whether the emitted ruleset admits replies through connection tracking.
 ///
@@ -1130,8 +1174,27 @@ fn nft_rule(
                 .join(", ");
             parts.push(format!("{key} {{ {names} }}"));
         }
+        if !r.users.is_empty() {
+            let users: Vec<String> = r
+                .users
+                .iter()
+                .map(|u| match u.parse::<u32>() {
+                    Ok(id) => id.to_string(),
+                    Err(_) => format!("\"{}\"", nft_quoted(u)),
+                })
+                .collect();
+            parts.push(format!("meta skuid {{ {} }}", users.join(", ")));
+        }
         if let Some(n) = r.protocol.number() {
             parts.push(format!("meta l4proto {n}"));
+        }
+        if !r.icmp_types.is_empty() {
+            let types: Vec<String> = r.icmp_types.iter().map(u8::to_string).collect();
+            let field = match fam {
+                Fam::V4 => "icmp type",
+                Fam::V6 => "icmpv6 type",
+            };
+            parts.push(format!("{field} {{ {} }}", types.join(", ")));
         }
         parts.extend(src);
         parts.extend(dst);
@@ -1175,8 +1238,8 @@ fn nft_rule(
         // kernel log is for what somebody should look at, and `log: true` is
         // the default in most policies.
         match action {
-            Action::Alert => taps.push(log_line("alert", r, chain_dir, fam, &parts)),
-            Action::Deny if r.log => taps.push(log_line("deny", r, chain_dir, fam, &parts)),
+            Action::Alert => taps.push(log_line("alert", &r.name, chain_dir, fam, &parts)),
+            Action::Deny if r.log => taps.push(log_line("deny", &r.name, chain_dir, fam, &parts)),
             _ => {}
         }
         let verdict = match action {
@@ -1278,7 +1341,7 @@ fn over_limit_chain(r: &CompiledRule) -> String {
         let _ = writeln!(
             s,
             "        {}",
-            log_line("deny", r, Direction::Inbound, fam, &[])
+            log_line("deny", &r.name, Direction::Inbound, fam, &[])
         );
     }
     let _ = writeln!(
@@ -1299,7 +1362,7 @@ fn over_limit_chain(r: &CompiledRule) -> String {
 /// so it logs the start of a connection and not its packets.
 fn log_line(
     kind: &str,
-    r: &CompiledRule,
+    rule_name: &str,
     chain_dir: Direction,
     fam: Fam,
     matchers: &[String],
@@ -1317,7 +1380,7 @@ fn log_line(
         "{} {new}update @log_{kind}_{set} {{ {key} limit rate 1/second burst 100 packets }} \
          limit name \"log_{kind}\" {}",
         matchers.join(" "),
-        log_statement(kind, &r.name)
+        log_statement(kind, rule_name)
     )
     .trim()
     .to_string()
@@ -2121,6 +2184,19 @@ mod tests {
         // An alert is observation, not a verdict; evaluation continues.
         assert!(!nft.contains("ufw#alert#watch-db \" accept"));
         assert!(!nft.contains("ufw#alert#watch-db \" drop"));
+    }
+
+    #[test]
+    fn icmp_types_are_compared_in_the_field_of_their_family() {
+        let mut v4 = CompiledRule::new(1, "v4", Layer::Packet, Action::Allow);
+        v4.protocol = Protocol::Icmp;
+        v4.icmp_types = vec![3, 8];
+        let mut v6 = CompiledRule::new(2, "v6", Layer::Packet, Action::Allow);
+        v6.protocol = Protocol::IcmpV6;
+        v6.icmp_types = vec![2];
+        let nft = nft_artifact(&build(vec![v4, v6]));
+        assert!(nft.contains("meta l4proto 1 icmp type { 3, 8 } accept comment \"v4\""));
+        assert!(nft.contains("meta l4proto 58 icmpv6 type { 2 } accept comment \"v6\""));
     }
 
     #[test]

@@ -74,19 +74,21 @@ site — `public/downloads/unified-firewall_<ver>_<arch>.deb` (checksum alongsid
 it). Because it lives under `public/`, `vite build` copies it into `dist/` and a
 static host serves it directly; the site links to the file, not to a repo.
 
-Rebuild the package (from the repo root) after changing the binaries or bumping
-the version, then refresh the copy here:
+After a change to anything that is in the package, give it a new version in
+`Cargo.toml` if the last one was published, and build it again:
 
 ```sh
-sh build/linux/build-deb.sh                       # -> dist/unified-firewall_<ver>_<arch>.deb
-cp dist/unified-firewall_*_amd64.deb website/public/downloads/
-sha256sum website/public/downloads/unified-firewall_*_amd64.deb   # update LINUX_DEB in src/lib/content.ts
+build/linux/release-deb.sh            # builds it, replaces the copy here and its checksum, updates content.ts
+build/linux/release-deb.sh --check    # what CI runs: fails if the copy here is not what the source makes
 ```
+
+Both build in a container image that is pinned by its digest (Debian 11), without
+a network, so the result is the same on every machine and runs on servers with
+glibc 2.31 or newer. They need docker.
 
 The package installs `ufw-nft`, `ufwctl`, `ufw-daemon`, `ufw-waf` and the
 `firewall` wrapper to `/usr/bin`, the systemd units, and monitor-mode config —
-and starts in monitor mode (observes, never blocks). Update `LINUX_DEB` in
-`src/lib/content.ts` (version, size, sha256) when you replace the file.
+and starts in monitor mode (observes, never blocks).
 
 It embeds AppStream metadata (`/usr/share/metainfo/…metainfo.xml`), a
 machine-readable Apache-2.0 copyright, and a Debian changelog, so a software

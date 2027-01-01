@@ -5,12 +5,14 @@
 # Debian-family host with dpkg.
 #
 #   sh build/linux/build-deb.sh            # -> dist/unified-firewall_<ver>_<arch>.deb
-#   VERSION=0.1.2 sh build/linux/build-deb.sh
 #
 # What it installs on the target (mirrors install.sh, adapted to /usr):
 #   /usr/bin/{ufw-nft,ufwctl,ufw-daemon,ufw-waf,firewall}
 #   /lib/systemd/system/{firewall-policy,ufw-daemon,ufw-waf,ufw-nft}.service
 #   /lib/systemd/system/ufw-license-check.{service,timer}  (periodic re-check)
+#   /lib/systemd/system/ufw-cloudflare.{service,timer}  (off; keeps the list of
+#                                                Cloudflare's addresses current)
+#   /lib/systemd/system/ufw-alerts.{service,timer}  (off; reports to a webhook)
 #   /usr/share/unified-firewall/{policies,sig-rules}      (package-managed refs)
 #   /usr/src/unified-firewall-<version>/                  (kernel module source; built only on request)
 #   /etc/unified-firewall/daemon.toml                     (monitor-mode conffile)
@@ -20,9 +22,9 @@
 # installs, checks and purges the result on a clean Ubuntu.
 set -eu
 
-VERSION="${VERSION:-0.1.2}"
-RELEASE_DATE="${RELEASE_DATE:-2026-08-31}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+VERSION="${VERSION:-$(sh "$ROOT/build/linux/version.sh")}"
+RELEASE_DATE="${RELEASE_DATE:-2027-01-01}"
 ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
 
 # Reproducible builds: the same source must produce a byte-identical .deb.
@@ -90,14 +92,15 @@ sed 's#/usr/local/bin/ufw-nft#/usr/bin/ufw-nft#g' "$ROOT/build/linux/firewall.sh
 chmod 0755 "$STAGE/usr/bin/firewall"
 
 # systemd units, with ExecStart paths moved to /usr/bin.
-for u in firewall-policy ufw-daemon ufw-waf ufw-nft ufw-license-check; do
+for u in firewall-policy ufw-daemon ufw-waf ufw-nft ufw-license-check ufw-cloudflare ufw-alerts; do
     sed 's#/usr/local/bin/#/usr/bin/#g' "$ROOT/build/linux/$u.service" \
         > "$STAGE/lib/systemd/system/$u.service"
     chmod 0644 "$STAGE/lib/systemd/system/$u.service"
 done
-# The license re-check timer (no ExecStart to rewrite).
-cp "$ROOT/build/linux/ufw-license-check.timer" "$STAGE/lib/systemd/system/ufw-license-check.timer"
-chmod 0644 "$STAGE/lib/systemd/system/ufw-license-check.timer"
+# The timers (no ExecStart to rewrite).
+for t in ufw-license-check ufw-cloudflare ufw-alerts; do
+    install -m 0644 "$ROOT/build/linux/$t.timer" "$STAGE/lib/systemd/system/$t.timer"
+done
 
 # Kernel module source for DKMS, for identity-aware and DPI enforcement. Only the
 # source: it is C code in the kernel that reads untrusted packets, no policy for
@@ -115,6 +118,8 @@ chmod 0644 "$KSRC/dkms.conf"
 # Reference policies + signatures (package-managed, read-only).
 cp -R "$ROOT/policies" "$STAGE/usr/share/unified-firewall/policies"
 cp -R "$ROOT/sig-rules" "$STAGE/usr/share/unified-firewall/sig-rules"
+install -m 0644 "$ROOT/build/linux/place-files.sh" "$ROOT/build/linux/shipped-before.sha256" \
+    "$ROOT/build/linux/local-rules.yaml" "$STAGE/usr/share/unified-firewall/"
 
 # Monitor-mode daemon config as a conffile.
 cat > "$STAGE/etc/unified-firewall/daemon.toml" <<'CONF'
@@ -168,6 +173,7 @@ CONF
 chmod 0600 "$STAGE/etc/unified-firewall/daemon.toml"
 install -m 0644 "$ROOT/build/linux/never-block.conf" "$STAGE/etc/unified-firewall/never-block.conf"
 install -m 0644 "$ROOT/build/linux/waf.toml" "$STAGE/etc/unified-firewall/waf.toml"
+install -m 0644 "$ROOT/build/linux/alerts.conf" "$STAGE/etc/unified-firewall/alerts.conf"
 
 # Licensing config as a conffile. Installing it turns licensing ON: `ufw-nft
 # apply` then requires an activated key on this machine. The daemon and the
@@ -229,10 +235,9 @@ cat > "$STAGE/usr/share/metainfo/dev.unifiedfirewall.UnifiedFirewall.metainfo.xm
     <release version="$VERSION" date="$RELEASE_DATE">
       <description>
         <p>
-          First public Linux release: nftables packet enforcement, identity-aware
-          policy, IDS/IPS signatures, egress-anomaly and beaconing detection, an
-          adaptive auto-response engine, and the live console. Installs in monitor
-          mode.
+          For a server behind a proxy such as Cloudflare. Policies, settings and
+          local rules are kept on an upgrade. The Identity/DPI kernel module is
+          optional and off.
         </p>
       </description>
     </release>
@@ -250,6 +255,30 @@ Source: https://github.com/fahad90fa/Firewall
 Files: *
 Copyright: 2026 Unified Firewall
 License: Apache-2.0
+
+Files: daemon/src/unpack/brotli_dictionary.bin
+Copyright: 2009, 2010, 2013-2016 by the Brotli Authors
+License: MIT
+Comment: The word list of the Brotli format. It is part of the program ufw-waf.
+
+License: MIT
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in
+ all copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ THE SOFTWARE.
 
 License: Apache-2.0
  Licensed under the Apache License, Version 2.0 (the "License"); you may not use
@@ -271,10 +300,11 @@ CHANGELOG_DATE="$(date -uR -d "$RELEASE_DATE" 2>/dev/null || echo 'Sat, 22 Aug 2
 cat > "$STAGE/usr/share/doc/unified-firewall/changelog.Debian" <<CHG
 unified-firewall ($VERSION) unstable; urgency=medium
 
-  * First public Linux release: kernel-level packet enforcement via nftables,
-    identity-aware policy, IDS/IPS signatures, egress-anomaly and beaconing
-    detection, an adaptive auto-response engine, and the live web console.
-    Installs in monitor mode.
+  * For a server behind a proxy such as Cloudflare. What changed, and what each
+    test proves, is in the commits since 0.1.2.
+  * Your policies, settings and local-rules.yaml are kept. A shipped policy that
+    you edited stays, and the new version is next to it as <name>.new.
+  * Loaded rules are replaced the next time you run `firewall apply`.
 
  -- Unified Firewall <support@unifiedfirewall.dev>  $CHANGELOG_DATE
 CHG
@@ -302,6 +332,14 @@ anywhere, no other port):
                                                        undone after 2 minutes
                                                        unless you run
         sudo firewall confirm
+    Rules that only this server needs (SSH on another port, deploys that fetch
+    from git over SSH) go in /etc/unified-firewall/local-rules.yaml. An upgrade
+    never changes that file.
+    Cloudflare's address ranges change now and then. To have them fetched and
+    checked every day:  sudo systemctl enable --now ufw-cloudflare.timer
+    What a firewall cannot fix on this server: sudo firewall audit
+    To be told when rules are changed, a service stops, somebody logs in from a
+    new address or attacks pile up: sudo firewall alerts set-webhook
     For anything else start from a file in /etc/unified-firewall/policies.
     default_deny lets nothing in, SSH included, until you add your own rules.
 
@@ -355,6 +393,7 @@ cat > "$STAGE/DEBIAN/conffiles" <<'CONFF'
 /etc/unified-firewall/license.conf
 /etc/unified-firewall/never-block.conf
 /etc/unified-firewall/waf.toml
+/etc/unified-firewall/alerts.conf
 CONFF
 
 # postinst: seed /etc, say what will change, enable + start services.
@@ -371,9 +410,14 @@ install -d -m 0750 /var/lib/unified-firewall
 [ -s "$ETC/console-token" ] || \
     ( umask 077; head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n' > "$ETC/console-token" )
 
-# Seed config trees from the package-managed reference copies if empty.
-[ -z "$(ls -A "$ETC/policies" 2>/dev/null)" ] && cp -R "$SHARE/policies/." "$ETC/policies/" || true
-[ -z "$(ls -A "$ETC/sig-rules" 2>/dev/null)" ] && cp -R "$SHARE/sig-rules/." "$ETC/sig-rules/" || true
+# Shipped policies and signatures. One that the operator has edited stays as it
+# is, and the new version is put next to it, as <name>.new.
+for tree in policies sig-rules; do
+    sh "$SHARE/place-files.sh" "$SHARE/$tree" "$ETC/$tree" \
+        "/var/lib/unified-firewall/shipped-$tree.sha256" "$SHARE/shipped-before.sha256"
+done
+# What only this server needs. The operator's from the first day on.
+[ -e "$ETC/local-rules.yaml" ] || cp "$SHARE/local-rules.yaml" "$ETC/local-rules.yaml"
 [ -f "$ETC/daemon-policy/monitor_baseline.yaml" ] || \
     cp "$SHARE/policies/base/monitor_baseline.yaml" "$ETC/daemon-policy/monitor_baseline.yaml" 2>/dev/null || true
 
@@ -451,7 +495,9 @@ set -e
 # During an upgrade everything keeps running, the rules above all.
 [ "$1" != "upgrade" ] || exit 0
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl disable --now ufw-license-check.timer >/dev/null 2>&1 || true
+    for t in ufw-license-check ufw-cloudflare ufw-alerts; do
+        systemctl disable --now "$t.timer" >/dev/null 2>&1 || true
+    done
     for s in ufw-nft ufw-waf ufw-daemon firewall-policy; do
         systemctl disable --now "$s.service" >/dev/null 2>&1 || true
     done

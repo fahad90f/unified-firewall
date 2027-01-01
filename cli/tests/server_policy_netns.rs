@@ -12,22 +12,6 @@ mod lab;
 use lab::{have_ssh, lab};
 
 #[test]
-fn the_lab_itself_lets_everything_through_without_a_firewall() {
-    // The positive control: if this fails, no "blocked" below means anything.
-    let Some(s) = lab(r#"
-echo "web=$(reach tcp $CLOUDFLARE $S 443)"; echo "direct=$(reach tcp $VISITOR $S 443)"
-echo "ssh=$(reach tcp $OWNER $S 22)";       echo "postgres=$(reach tcp $VISITOR $S 5432)"
-echo "dns=$(can udp $S 1.1.1.1 53)";        echo "https=$(can tcp $S 9.9.9.9 443)"
-"#)
-    else {
-        return;
-    };
-    for k in ["web", "direct", "ssh", "postgres", "dns", "https"] {
-        s.is(k, "yes");
-    }
-}
-
-#[test]
 fn a_policy_nftables_cannot_express_is_refused_and_the_rules_are_named() {
     // web_server.yaml opens its ports with `allow-inspect` and gates egress on
     // program identity. Neither exists in nftables, so loading it used to block
@@ -182,28 +166,6 @@ echo "drop=$(nft list table inet ufw | grep -c 'policy drop' || true)"
 }
 
 #[test]
-fn a_policy_that_would_cut_the_current_ssh_client_is_refused() {
-    let Some(s) = lab(r#"
-export SSH_CONNECTION="$OWNER 50022 $S 22"
-$NFT apply $POLICIES/base/default_deny.yaml; echo "apply=$?"; echo "loaded=$(loaded)"
-$NFT trial $POLICIES/base/default_deny.yaml 60; echo "trial=$?"; echo "loaded2=$(loaded)"
-# Allowed only from the management network, and the owner is not on it.
-$NFT apply $POLICIES/server/web_server.yaml --packet-only; echo "po=$?"; echo "loaded3=$(loaded)"
-"#)
-    else {
-        return;
-    };
-    s.is("apply", "1");
-    s.is("loaded", "no");
-    s.is("trial", "1");
-    s.is("loaded2", "no");
-    s.is("po", "1");
-    s.is("loaded3", "no");
-    s.says("198.51.100.7");
-    s.says("port 22");
-}
-
-#[test]
 fn sudo_hiding_the_ssh_variables_does_not_hide_the_session() {
     // sudo's default env_reset removes SSH_CONNECTION, which is how nearly every
     // real invocation runs. The parent shell still has it.
@@ -216,79 +178,6 @@ echo "loaded=$(loaded)"
     };
     s.is("exit", "1");
     s.is("loaded", "no");
-}
-
-#[test]
-fn an_established_ssh_login_is_protected_even_without_any_variable() {
-    if !have_ssh() {
-        return;
-    }
-    // tmux, screen and `at` jobs have no SSH parent at all. A live connection to
-    // sshd is evidence enough that someone is administering the box remotely.
-    let Some(s) = lab(r#"
-real_sshd; login sleep 3 & sleep 1
-$NFT apply $POLICIES/base/default_deny.yaml; echo "exit=$?"; echo "loaded=$(loaded)"
-"#)
-    else {
-        return;
-    };
-    s.is("exit", "1");
-    s.is("loaded", "no");
-    s.says("198.51.100.7");
-}
-
-#[test]
-fn a_connection_where_only_the_server_speaks_carries_on() {
-    // A download, server-sent events, or SSH while a command prints. Without
-    // tracking beforehand the kernel takes the server's next packet for a new
-    // outbound connection and drops it, until the client happens to speak.
-    let Some(s) = lab(r#"
-serve_ticks() { python3 -c "
-import socket,time
-l=socket.create_server(('$S',8443)); c,_=l.accept()
-for i in range(60): c.send(b'x'); time.sleep(0.1)"; }
-sed 's/web: \[80, 443\]/web: [80, 443, 8443]/' $POLICIES/server/web_server_behind_proxy.yaml > /run/p.yaml
-serve_ticks & sleep 0.4
-inet python3 -c "
-import socket,time
-s=socket.create_connection(('$S',8443),source_address=('$CLOUDFLARE',0)); s.settimeout(2.5); t=time.time()
-try:
-    while s.recv(1): last=time.time()-t
-except OSError: pass
-print('ticks_after=' + ('yes' if last > 4 else 'stopped at %.1fs' % last), flush=True)" &
-C=$!; sleep 1; $NFT apply /run/p.yaml >/dev/null; wait $C
-echo "left_behind=$(nft list tables | grep -vc 'inet ufw$')"
-"#)
-    else {
-        return;
-    };
-    s.is("ticks_after", "yes");
-    s.is("left_behind", "0");
-}
-
-#[test]
-fn the_ssh_session_that_applies_the_policy_survives_it() {
-    if !have_ssh() {
-        return;
-    }
-    // Nothing tracked connections before, so the kernel meets this session in the
-    // middle. The client is silent (`-n`): if the server's own output were
-    // dropped, the operator would sit in front of a frozen terminal and never
-    // read that they have two minutes to confirm.
-    let Some(s) = lab(r#"
-real_sshd
-T=6 login "$NFT apply $POLICIES/server/web_server_behind_proxy.yaml; echo over_ssh=\$?; sleep 1; echo later=yes"
-echo "second_login=$(T=6 login echo yes)"
-echo "confirm=$(T=6 login "$NFT confirm" >/dev/null && echo yes || echo no)"
-"#)
-    else {
-        return;
-    };
-    s.is("over_ssh", "0");
-    s.is("later", "yes");
-    s.is("second_login", "yes");
-    s.is("confirm", "yes");
-    s.says("ON TRIAL");
 }
 
 #[test]
@@ -310,65 +199,270 @@ $NFT apply $P --confirm-within 2 >/dev/null; $NFT confirm; sleep 3.2; echo "conf
     s.says("ufw-nft confirm");
 }
 
-#[test]
-fn the_behind_proxy_policy_protects_a_real_web_server() {
-    let Some(s) = lab(r#"
+over_both_families! {
+    fn the_lab_itself_lets_everything_through_without_a_firewall(lab) {
+        // The positive control: if this fails, no "blocked" below means anything.
+        let Some(s) = lab(r#"
+echo "web=$(reach tcp $CLOUDFLARE $S 443)"; echo "direct=$(reach tcp $VISITOR $S 443)"
+echo "ssh=$(reach tcp $OWNER $S 22)";       echo "postgres=$(reach tcp $VISITOR $S 5432)"
+echo "dns=$(can udp $S $DNS 53)";        echo "https=$(can tcp $S $UP 443)"
+"#)
+        else {
+            return;
+        };
+        for k in ["web", "direct", "ssh", "postgres", "dns", "https"] {
+            s.is(k, "yes");
+        }
+    }
+
+    fn a_policy_that_would_cut_the_current_ssh_client_is_refused(lab) {
+        let Some(s) = lab(r#"
+echo "owner=$OWNER"
+export SSH_CONNECTION="$OWNER 50022 $S 22"
+$NFT apply $POLICIES/base/default_deny.yaml; echo "apply=$?"; echo "loaded=$(loaded)"
+$NFT trial $POLICIES/base/default_deny.yaml 60; echo "trial=$?"; echo "loaded2=$(loaded)"
+# Allowed only from the management network, and the owner is not on it.
+$NFT apply $POLICIES/server/web_server.yaml --packet-only; echo "po=$?"; echo "loaded3=$(loaded)"
+"#)
+        else {
+            return;
+        };
+        s.is("apply", "1");
+        s.is("loaded", "no");
+        s.is("trial", "1");
+        s.is("loaded2", "no");
+        s.is("po", "1");
+        s.is("loaded3", "no");
+        s.says(s.values["owner"].as_str());
+        s.says("port 22");
+    }
+
+    fn an_established_ssh_login_is_protected_even_without_any_variable(lab) {
+        if !have_ssh() {
+            return;
+        }
+        // tmux, screen and `at` jobs have no SSH parent at all. A live connection to
+        // sshd is evidence enough that someone is administering the box remotely.
+        let Some(s) = lab(r#"
+echo "owner=$OWNER"
+real_sshd; login "touch /run/logged_in; sleep 9" &
+for i in $(seq 100); do [ -e /run/logged_in ] && break; sleep 0.1; done
+$NFT apply $POLICIES/base/default_deny.yaml; echo "exit=$?"; echo "loaded=$(loaded)"
+"#)
+        else {
+            return;
+        };
+        s.is("exit", "1");
+        s.is("loaded", "no");
+        s.says(s.values["owner"].as_str());
+    }
+
+    fn a_connection_where_only_the_server_speaks_carries_on(lab) {
+        // A download, server-sent events, or SSH while a command prints. Without
+        // tracking beforehand the kernel takes the server's next packet for a new
+        // outbound connection and drops it, until the client happens to speak.
+        let Some(s) = lab(r#"
+serve_ticks() { python3 -c "
+import socket,time
+l=socket.create_server(('$S',8443),family=$FAMILY); c,_=l.accept()
+for i in range(60): c.send(b'x'); time.sleep(0.1)"; }
+sed 's/web: \[80, 443\]/web: [80, 443, 8443]/' $POLICIES/server/web_server_behind_proxy.yaml > /run/p.yaml
+serve_ticks & sleep 0.4
+inet python3 -c "
+import socket,time
+s=socket.create_connection(('$S',8443),source_address=('$CLOUDFLARE',0)); s.settimeout(2.5); t=time.time()
+try:
+    while s.recv(1): last=time.time()-t
+except OSError: pass
+print('ticks_after=' + ('yes' if last > 4 else 'stopped at %.1fs' % last), flush=True)" &
+C=$!; sleep 1; $NFT apply /run/p.yaml >/dev/null; wait $C
+echo "left_behind=$(nft list tables | grep -vc 'inet ufw$')"
+"#)
+        else {
+            return;
+        };
+        s.is("ticks_after", "yes");
+        s.is("left_behind", "0");
+    }
+
+    fn the_ssh_session_that_applies_the_policy_survives_it(lab) {
+        if !have_ssh() {
+            return;
+        }
+        // Nothing tracked connections before, so the kernel meets this session in the
+        // middle. The client is silent (`-n`): if the server's own output were
+        // dropped, the operator would sit in front of a frozen terminal and never
+        // read that they have two minutes to confirm.
+        let Some(s) = lab(r#"
+real_sshd
+T=20 login "$NFT apply $POLICIES/server/web_server_behind_proxy.yaml; echo over_ssh=\$?; sleep 1; echo later=yes"
+echo "second_login=$(T=20 login echo yes)"
+echo "confirm=$(T=20 login "$NFT confirm" >/dev/null && echo yes || echo no)"
+"#)
+        else {
+            return;
+        };
+        s.is("over_ssh", "0");
+        s.is("later", "yes");
+        s.is("second_login", "yes");
+        s.is("confirm", "yes");
+        s.says("ON TRIAL");
+    }
+
+    fn the_behind_proxy_policy_protects_a_real_web_server(lab) {
+        let Some(s) = lab(r#"
 export SSH_CONNECTION="$OWNER 50022 $S 22"
 $NFT apply $POLICIES/server/web_server_behind_proxy.yaml; echo "exit=$?"
 $NFT confirm >/dev/null
 echo "proxy_https=$(reach tcp $CLOUDFLARE $S 443)"; echo "proxy_http=$(reach tcp $CLOUDFLARE $S 80)"
 echo "direct_https=$(reach tcp $VISITOR $S 443)";   echo "direct_http=$(reach tcp $VISITOR $S 80)"
 echo "ssh=$(reach tcp $OWNER $S 22)"
-echo "dns=$(can udp $S 1.1.1.1 53)"; echo "ntp=$(can udp $S 9.9.9.9 123)"; echo "https=$(can tcp $S 9.9.9.9 443)"
-echo "local_db=$(can tcp 127.0.0.1 127.0.0.1 5432)"; echo "local_db_public_ip=$(can tcp $S $S 5432)"
+echo "dns=$(can udp $S $DNS 53)"; echo "ntp=$(can udp $S $UP 123)"; echo "https=$(can tcp $S $UP 443)"
+echo "local_db=$(can tcp $LO $LO 5432)"; echo "local_db_public_ip=$(can tcp $S $S 5432)"
 echo "db_direct=$(reach tcp $VISITOR $S 5432)";     echo "db_from_proxy=$(reach tcp $CLOUDFLARE $S 5432)"
 # Ports a stateless ruleset would have to trust as "replies".
 for sp in 53 80 123 443; do echo "db_from_port_$sp=$(reach tcp $VISITOR $S 5432 $sp)"; done
 "#)
-    else {
-        return;
-    };
-    s.is("exit", "0");
-    for k in [
-        "proxy_https",
-        "proxy_http",
-        "ssh",
-        "dns",
-        "ntp",
-        "https",
-        "local_db",
-        "local_db_public_ip",
-    ] {
-        s.is(k, "yes");
+        else {
+            return;
+        };
+        s.is("exit", "0");
+        for k in [
+            "proxy_https",
+            "proxy_http",
+            "ssh",
+            "dns",
+            "ntp",
+            "https",
+            "local_db",
+            "local_db_public_ip",
+        ] {
+            s.is(k, "yes");
+        }
+        for k in [
+            "direct_https",
+            "direct_http",
+            "db_direct",
+            "db_from_proxy",
+            "db_from_port_53",
+            "db_from_port_80",
+            "db_from_port_123",
+            "db_from_port_443",
+        ] {
+            s.is(k, "no");
+        }
     }
-    for k in [
-        "direct_https",
-        "direct_http",
-        "db_direct",
-        "db_from_proxy",
-        "db_from_port_53",
-        "db_from_port_80",
-        "db_from_port_123",
-        "db_from_port_443",
-    ] {
-        s.is(k, "no");
-    }
-}
 
-#[test]
-fn an_ssh_flood_from_one_address_does_not_lock_out_another() {
-    // A single shared limit is a lockout anyone on the internet can trigger:
-    // spend the budget and the owner cannot connect. The limit is per source.
-    let Some(s) = lab(r#"
+    fn an_ssh_flood_from_one_address_does_not_lock_out_another(lab) {
+        // A single shared limit is a lockout anyone on the internet can trigger:
+        // spend the budget and the owner cannot connect. The limit is per source.
+        let Some(s) = lab(r#"
 $NFT apply $POLICIES/server/web_server_behind_proxy.yaml >/dev/null
 n=0; for i in $(seq 1 25); do
   timeout 0.3 ip netns exec internet "$NETPROBE" talk tcp $VISITOR $S 22 && n=$((n+1)); done
 echo "flood_capped=$([ $n -lt 25 ] && [ $n -gt 0 ] && echo yes || echo "$n of 25 got in")"
 echo "owner=$(reach tcp $OWNER $S 22)"
 "#)
-    else {
+        else {
+            return;
+        };
+        s.is("flood_capped", "yes");
+        s.is("owner", "yes");
+    }
+}
+
+/// Send one ICMP message of every type there is, and see which arrive. `hear` runs
+/// on the receiving side, where a raw socket gets what the firewall let in.
+const EVERY_TYPE: &str = r#"
+cat > /run/icmp.py <<'P'
+import socket, struct, sys, time
+what, src, dst = sys.argv[1:4]
+v6 = ':' in src
+s = socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_RAW, 58 if v6 else 1)
+s.bind((src, 0))
+if what == 'hear':
+    got, end = set(), time.time() + 4
+    while (left := end - time.time()) > 0:
+        s.settimeout(left)
+        try: m = s.recv(2000)
+        except OSError: break
+        m = m if v6 else m[(m[0] & 15) * 4:]
+        if m[8:] == b'ufw-probe' * 8: got.add(m[0])
+    print(f"{sys.argv[4]}={' '.join(map(str, sorted(got)))}", flush=True)
+else:
+    for _ in range(2):
+        for t in range(256):
+            m = struct.pack('!BBHI', t, 0, 0, 0) + b'ufw-probe' * 8
+            if not v6:
+                n = sum(struct.unpack('!40H', m))
+                n = (n >> 16) + (n & 0xffff); n += n >> 16
+                m = m[:2] + struct.pack('!H', ~n & 0xffff) + m[4:]
+            try: s.sendto(m, (dst, 0))
+            except OSError: pass
+P
+every_type() {
+  python3 /run/icmp.py hear $S $VISITOR in & A=$!
+  inet python3 /run/icmp.py hear $VISITOR $S out & B=$!
+  sleep 1
+  inet python3 /run/icmp.py send $VISITOR $S; python3 /run/icmp.py send $S $VISITOR
+  wait $A $B
+}
+"#;
+
+#[test]
+fn only_the_icmp_types_a_server_needs_get_through() {
+    let Some(s) = lab(&format!(
+        r#"{EVERY_TYPE}
+$NFT apply $POLICIES/server/web_server_behind_proxy.yaml >/dev/null; echo "apply=$?"
+every_type
+"#
+    )) else {
         return;
     };
-    s.is("flood_capped", "yes");
-    s.is("owner", "yes");
+    s.is("apply", "0");
+    // Unreachable (path-MTU discovery is one of its codes), ping, time exceeded,
+    // parameter problem. No redirect (5), which changes routes.
+    s.is("in", "3 8 11 12");
+    // Nothing but the answer to that ping.
+    s.is("out", "0");
+}
+
+#[test]
+fn only_the_icmpv6_types_a_server_needs_get_through() {
+    let Some(s) = lab::lab6(&format!(
+        r#"{EVERY_TYPE}
+$NFT apply $POLICIES/server/web_server_behind_proxy.yaml >/dev/null; echo "apply=$?"
+every_type
+"#
+    )) else {
+        return;
+    };
+    s.is("apply", "0");
+    // Unreachable, packet too big, time exceeded, parameter problem, ping; the
+    // router asking for multicast listeners; router and neighbour discovery
+    // without redirects (137).
+    s.is("in", "1 2 3 4 128 130 134 135 136");
+    // The answer to the ping (129), and discovery.
+    s.is("out", "129 131 132 133 135 136 143");
+}
+
+/// IPv6 finds its neighbours with ICMPv6, again and again. Get a type wrong, and
+/// the server works for a minute and is then gone.
+#[test]
+fn ipv6_neighbours_are_found_under_the_policy() {
+    let Some(s) = lab::lab6(
+        r#"
+$NFT apply $POLICIES/server/web_server_behind_proxy.yaml >/dev/null; echo "apply=$?"
+both_forget() { ip -6 neigh flush all; ip -n internet -6 neigh flush all; }
+both_forget; echo "in=$(reach tcp $CLOUDFLARE $S 443)"
+both_forget; echo "out=$(can tcp $S $UP 443)"
+echo "blocked=$(reach tcp $VISITOR $S 443)"
+"#,
+    ) else {
+        return;
+    };
+    s.is("apply", "0");
+    s.is("in", "yes");
+    s.is("out", "yes");
+    s.is("blocked", "no");
 }

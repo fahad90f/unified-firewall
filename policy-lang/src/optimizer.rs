@@ -244,6 +244,8 @@ fn same_predicate_and_action(a: &CompiledRule, b: &CompiledRule) -> bool {
         && a.dpi == b.dpi
         && a.interfaces == b.interfaces
         && a.schedule == b.schedule
+        && a.users == b.users
+        && a.icmp_types == b.icmp_types
 }
 
 // ===========================================================================
@@ -389,6 +391,15 @@ pub fn covers(wide: &CompiledRule, narrow: &CompiledRule) -> bool {
     if !wide.interfaces.is_empty() && wide.interfaces != narrow.interfaces {
         return false;
     }
+    if !wide.users.is_empty()
+        && (narrow.users.is_empty() || !narrow.users.iter().all(|u| wide.users.contains(u)))
+    {
+        return false;
+    }
+    let (types, of) = (&wide.icmp_types, &narrow.icmp_types);
+    if !types.is_empty() && (of.is_empty() || !of.iter().all(|t| types.contains(t))) {
+        return false;
+    }
 
     if !wide.source.covers(&narrow.source) || !wide.dest.covers(&narrow.dest) {
         return false;
@@ -461,6 +472,8 @@ fn try_merge(a: &mut CompiledRule, b: &CompiledRule) -> bool {
         || a.dpi != b.dpi
         || a.interfaces != b.interfaces
         || a.schedule != b.schedule
+        || a.users != b.users
+        || a.icmp_types != b.icmp_types
         || a.log != b.log
         || a.stateful != b.stateful
     {
@@ -565,6 +578,10 @@ pub fn is_ebpf_expressible(rule: &CompiledRule) -> bool {
     // path; the tc fast-path table has no token-bucket state to carry it, so a
     // rate-limited rule offloaded there would silently permit at full rate.
     if rule.rate_limit.is_some() {
+        return false;
+    }
+    // Nor does the table have a place for the type of an ICMP message.
+    if !rule.icmp_types.is_empty() {
         return false;
     }
     // Zone classification depends on the daemon's network profile, which the
@@ -1084,6 +1101,31 @@ mod tests {
             !is_ebpf_expressible(&r),
             "a rate limit must force the rule onto the netfilter path"
         );
+    }
+
+    /// An allow for some types says nothing about the others, so a rule for those
+    /// that comes after it has to stay.
+    #[test]
+    fn an_icmp_rule_for_some_types_does_not_hide_one_for_all() {
+        let icmp = |id, name: &str, priority, action, types: &[u8]| {
+            let mut r = rule(id, name, priority, action);
+            r.protocol = Protocol::Icmp;
+            r.icmp_types = types.to_vec();
+            r
+        };
+        let left = |rules: Vec<CompiledRule>| {
+            let mut p = policy_of(rules);
+            optimize(&mut p, &OptimizerOptions::default());
+            p.rules.iter().map(|r| r.name.clone()).collect::<Vec<_>>()
+        };
+        let some = icmp(1, "some", 10, Action::Allow, &[3, 8]);
+        let all = icmp(2, "all", 20, Action::Deny, &[]);
+        let other = icmp(3, "other", 20, Action::Allow, &[11]);
+        let fewer = icmp(4, "fewer", 20, Action::Allow, &[8]);
+        assert_eq!(left(vec![some.clone(), all.clone()]), ["some", "all"]);
+        assert_eq!(left(vec![some.clone(), other]), ["some", "other"]);
+        assert_eq!(left(vec![some.clone(), fewer]), ["some"]);
+        assert!(!is_ebpf_expressible(&some) && is_ebpf_expressible(&all));
     }
 
     #[test]

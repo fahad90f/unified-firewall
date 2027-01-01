@@ -1,0 +1,15 @@
+[Unit]
+Description=Unified Firewall — look every minute whether there is something to report
+Documentation=https://github.com/fahad90fa/Firewall
+
+# Installed but off:
+#   sudo firewall alerts set-webhook
+#   sudo systemctl enable --now ufw-alerts.timer
+[Timer]
+OnActiveSec=5s
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

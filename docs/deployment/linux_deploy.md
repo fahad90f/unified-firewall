@@ -13,7 +13,7 @@
 
 ```sh
 build/linux/package.sh deb        # or rpm
-sudo dpkg -i unified-firewall_0.1.0_amd64.deb
+sudo dpkg -i unified-firewall_<version>_amd64.deb
 ```
 
 The package installs the machinery and **no policy**, and the daemon will not

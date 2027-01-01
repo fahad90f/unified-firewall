@@ -33,20 +33,32 @@
 //! Everything lives in one table, `inet ufw`, so `revert` removes exactly what
 //! this tool added and touches no other firewall rules on the host.
 
+mod alerts;
+mod audit;
+mod cloudflare;
 mod dashboard;
+mod drift;
 mod host_report;
 mod knock;
+mod learn;
 mod license;
+mod outgoing;
 mod ssh_guard;
 mod state;
+mod web;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-use ufw_policy_lang::compiler::linux::{nft_losses, nft_ruleset, LossEffect, NftLoss, NftMode};
-use ufw_policy_lang::{compile_file, CompileOptions};
-use ufw_shared::policy_types::{CompiledPolicy, Decision};
+use ufw_policy_lang::compiler::linux::{
+    nft_losses, nft_ruleset, LossEffect, NftLoss, NftMode, DEFAULT_RULE,
+};
+use ufw_policy_lang::error::codes;
+use ufw_policy_lang::{compile_with_loader, CompileOptions, FsLoader, LocalRules, SourceLoader};
+use ufw_shared::cloudflare::NAME as CLOUDFLARE;
+use ufw_shared::json::{self, Json, JsonWriter};
+use ufw_shared::policy_types::{Cidr, CompiledPolicy, Decision};
 use ufw_shared::Platform;
 
 use state::State;
@@ -74,6 +86,14 @@ fn main() -> ExitCode {
         Some("render") => cmd_render(rest),
         Some("dashboard") => cmd_dashboard(rest),
         Some("knock") => cmd_knock(rest),
+        Some("learn") => learn::cmd_learn(rest),
+        Some("audit") => match audit::cmd_audit(rest) {
+            Ok(true) => Ok(()),
+            Ok(false) => return ExitCode::from(2),
+            Err(e) => Err(e),
+        },
+        Some("alerts") => alerts::cmd_alerts(rest),
+        Some("cloudflare") => cloudflare::cmd_cloudflare(rest),
         Some("license") => license::cmd_license(rest),
         Some("-h") | Some("--help") | None => {
             print_usage();
@@ -107,13 +127,16 @@ USAGE:
                    [--packet-only]        Load it without those rules; prints exactly what is lost
                    [--confirm-within S]   Undo it after S seconds unless `confirm` is run. Always on
                                           (120 s) for a default-deny policy applied over SSH.
+                   [--git-in DIR]         Also look in DIR for git repositories that fetch over SSH,
+                                          and say which of them the policy would cut off. Repeatable.
     ufw-nft trial  <policy.yaml> <secs>   Same as apply --confirm-within <secs>
     ufw-nft confirm                       Keep the policy that is on trial
     ufw-nft boot-apply [fallback.yaml]    Restore the last-applied policy at boot (for systemd)
     ufw-nft status                        Show the loaded ruleset and per-rule counters
     ufw-nft revert                        Remove the ruleset (table inet ufw)
-    ufw-nft check  <policy.yaml>          Compile and validate with nft, loading nothing, and
-                                          show which ports it opens and closes on this host
+    ufw-nft check  <policy.yaml>          Compile and validate with nft, loading nothing, and show
+                                          which ports it opens and closes on this host, and which
+                   [--git-in DIR]         connections of this host it would stop
     ufw-nft render <policy.yaml>          Print the exact ruleset `apply` would load
     ufw-nft dashboard [addr:port]         Serve the live web console (default 127.0.0.1:8787)
                       [--tls-cert F --tls-key F --tls-client-ca F]
@@ -121,6 +144,21 @@ USAGE:
                                           --tls-client-ca is mapped to an RBAC role by its SHA-256
                                           fingerprint (console-auth.json). Needs a --features tls build.
     ufw-nft knock  <port> <k1> <k2>…      Hide a port behind a knock sequence (off | status)
+    ufw-nft learn  start|show|propose|stop
+                                          Note which user connects where, and propose outbound rules
+                                          per user from it. Blocks nothing and loads no rule.
+    ufw-nft cloudflare status             Show the list of Cloudflare's addresses, its date, and who uses it
+    ufw-nft cloudflare update             Get the current list, check it, and put it into force in the
+                                          loaded rules, the WAF and the never-block list. Any doubt
+                                          keeps the last good one ({timer} runs this).
+    ufw-nft audit [--backups <folder>]    Look for what a firewall cannot fix: SSH logins, programs
+                                          and Docker ports open to everyone, missing security
+                                          updates, old backups. Changes nothing. Ends with 2 if
+                                          there is something to do
+    ufw-nft alerts status|test            Show what is reported and where to; send a test message
+    ufw-nft alerts set-webhook            Ask for the address to send alerts to (kept for root only)
+    ufw-nft alerts check                  Look once: changed rules, stopped services, SSH logins from
+                                          new addresses, attacks ({alerts} runs this every minute)
     ufw-nft license activate <KEY>        Activate this machine (node-locked, one key one machine)
     ufw-nft license status [--refresh]    Show the license state (and re-check online with --refresh)
     ufw-nft license check                 Re-validate online. A lapsed key blocks changes; loaded
@@ -137,25 +175,44 @@ The dashboard shows, live: every rule with its packet counters, every denied
 or alerted packet with the rule and reason that produced it, attack-pattern
 analysis per source, and this host's listening services and connections.
 
-A bare policy name is looked up under {} —
-`apply default_deny` finds base/default_deny.yaml there.",
-        POLICY_DIR
+A bare policy name is looked up under {POLICY_DIR} —
+`apply default_deny` finds base/default_deny.yaml there.
+
+Rules of this one host (its SSH port, where its deploys fetch from) belong in
+{LOCAL_RULES}. They are added to every policy
+loaded here, and no upgrade changes that file.",
+        timer = cloudflare::TIMER,
+        alerts = alerts::TIMER
     );
 }
 
 // --- commands --------------------------------------------------------------
 
-/// `<policy> [--packet-only] [--confirm-within SECS]`.
+/// `<policy> [--packet-only] [--confirm-within SECS] [--git-in DIR]…`.
 struct LoadArgs {
     path: PathBuf,
     mode: NftMode,
     confirm_within: Option<u64>,
+    /// Folders to look in for git repositories that use SSH.
+    git_in: Vec<PathBuf>,
+}
+
+impl LoadArgs {
+    fn report(&self, compiled: &CompiledRuleset) -> Result<String, String> {
+        let git = if self.git_in.is_empty() {
+            None
+        } else {
+            Some(outgoing::git_over_ssh(&self.git_in)?)
+        };
+        Ok(host_report::report(compiled, git.as_ref()))
+    }
 }
 
 fn load_args(args: &[String]) -> Result<LoadArgs, String> {
     let mut name = None;
     let mut mode = NftMode::Exact;
     let mut confirm_within = None;
+    let mut git_in = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -166,6 +223,7 @@ fn load_args(args: &[String]) -> Result<LoadArgs, String> {
                     .ok_or("--confirm-within needs a number of seconds")?;
                 confirm_within = Some(trial_secs(v)?);
             }
+            "--git-in" => git_in.push(it.next().ok_or("--git-in needs a folder")?.into()),
             f if f.starts_with("--") => return Err(format!("unknown flag {f}")),
             _ if name.is_none() => name = Some(a),
             _ => return Err(format!("unexpected argument {a}")),
@@ -175,6 +233,7 @@ fn load_args(args: &[String]) -> Result<LoadArgs, String> {
         path: resolve_policy(name.ok_or("usage: ufw-nft apply <policy.yaml>")?)?,
         mode,
         confirm_within,
+        git_in,
     })
 }
 
@@ -195,7 +254,7 @@ fn cmd_trial(args: &[String]) -> Result<(), String> {
     let secs = args
         .iter()
         .enumerate()
-        .filter(|(_, a)| !a.starts_with("--"))
+        .filter(|(i, a)| !a.starts_with("--") && (*i == 0 || args[i - 1] != "--git-in"))
         .nth(1)
         .map(|(i, _)| i)
         .ok_or("usage: ufw-nft trial <policy.yaml> <secs>")?;
@@ -232,7 +291,7 @@ fn load_policy(args: &LoadArgs) -> Result<(), String> {
     nft_pipe(&compiled.nft, true)
         .map_err(|e| format!("the generated ruleset failed nft's own check: {e}"))?;
 
-    println!("{}", host_report::report(&compiled));
+    println!("{}", args.report(&compiled)?);
 
     let trial = match args.confirm_within {
         None if compiled.restrictive && !sessions.is_empty() => Some(CONFIRM_SECS),
@@ -572,7 +631,13 @@ fn boot_restore(st: &State) -> Result<(), String> {
 }
 
 fn boot_load(path: &Path, mode: NftMode) -> Result<CompiledRuleset, String> {
-    let compiled = compile_ruleset(path, mode)?;
+    // A mistake in the operator's own file must not leave the host without any
+    // rules. Nobody is there to correct it.
+    let compiled = compile_ruleset(path, mode).or_else(|e| {
+        let without = compile_with(path, mode, None)?;
+        eprintln!("  \u{26a0} loading without your own rules from {LOCAL_RULES}: {e}");
+        Ok::<_, String>(without)
+    })?;
     if !compiled.losses.is_empty() {
         eprintln!(
             "  \u{26a0} {} is loaded without these rules:\n{}",
@@ -600,8 +665,9 @@ fn note_unrecorded(e: String) -> Result<(), String> {
 /// Rules nftables cannot express are listed rather than failed on, so that a
 /// policy written for the kernel module can still be checked here.
 fn cmd_check(args: &[String]) -> Result<(), String> {
-    let LoadArgs { path, mode, .. } = load_args(args)?;
-    let compiled = compile_ruleset(&path, mode)?;
+    let args = load_args(args)?;
+    let (path, mode) = (&args.path, args.mode);
+    let compiled = compile_ruleset(path, mode)?;
     nft_pipe(&compiled.nft, true)
         .map_err(|e| format!("the generated ruleset failed nft's own check: {e}"))?;
     if !compiled.losses.is_empty() {
@@ -614,7 +680,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
             describe_losses(&compiled.losses)
         );
     }
-    println!("{}", host_report::report(&compiled));
+    println!("{}", args.report(&compiled)?);
     println!(
         "ok: {} compiles to a ruleset nft accepts ({} would be enforced; nothing was loaded)",
         path.display(),
@@ -759,6 +825,9 @@ fn cmd_status() -> Result<(), String> {
     if let Some(warning) = license::warning() {
         eprintln!("\u{26a0} {warning}");
     }
+    if let Some(warning) = drift::warning() {
+        eprintln!("\u{26a0} {warning}");
+    }
     let out = nft_run(&["-t", "list", "table", "inet", "ufw"])?;
     if out.status.success() {
         print!("{}", String::from_utf8_lossy(&out.stdout));
@@ -821,6 +890,9 @@ fn cmd_revert(args: &[String]) -> Result<(), String> {
 /// Where `make install` / install.sh put the shipped policies.
 const POLICY_DIR: &str = "/etc/unified-firewall/policies";
 
+/// The operator's own rules and groups, added to whichever policy is loaded.
+pub const LOCAL_RULES: &str = "/etc/unified-firewall/local-rules.yaml";
+
 /// Resolve a policy argument: an existing path wins; a bare name is looked up
 /// under the installed policy tree, so `firewall apply default_deny` works
 /// from any directory once the project is installed.
@@ -872,11 +944,181 @@ pub struct CompiledRuleset {
     /// Rule name → the YAML `description:`, the human "why" the dashboard
     /// shows next to a denial.
     pub descriptions: Vec<(String, String)>,
+    /// How much of it comes from [`LOCAL_RULES`]: rules and groups, counted.
+    pub own: usize,
+    /// What the operator should know about that file, such as a group that this
+    /// policy has no use for.
+    pub own_notes: Vec<String>,
+    /// What it was made from, if the list of Cloudflare's addresses is part of it
+    /// and it has to be made again when that changes.
+    pub sources: Option<Sources>,
 }
 
-/// Compile `path` to its nftables ruleset with per-rule counters added.
+/// Everything a ruleset is compiled from, as text. The files it came from may be
+/// edited later, and an edit is not in force until somebody applies it.
+#[derive(Clone)]
+pub struct Sources {
+    /// Decides the rules' ids.
+    name: String,
+    text: String,
+    includes: Vec<(String, String)>,
+    local: Option<String>,
+    /// What `cloudflare-ips` stood for.
+    cloudflare: Vec<Cidr>,
+}
+
+impl Sources {
+    fn uses_cloudflare(&self) -> bool {
+        let texts = [Some(&self.text), self.local.as_ref()];
+        let texts = texts.into_iter().flatten();
+        texts
+            .chain(self.includes.iter().map(|(_, t)| t))
+            .any(|t| t.contains(CLOUDFLARE))
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut w = JsonWriter::with_capacity(8192);
+        w.begin_object();
+        w.str_field("name", &self.name);
+        w.str_field("text", &self.text);
+        w.opt_str_field("local", self.local.as_deref());
+        w.begin_object_field("includes");
+        for (target, text) in &self.includes {
+            w.str_field(target, text);
+        }
+        w.end_object();
+        let ranges: Vec<String> = self.cloudflare.iter().map(Cidr::to_string).collect();
+        w.str_field("cloudflare", &ranges.join(" "));
+        w.end_object();
+        w.finish()
+    }
+
+    pub fn from_json(text: &str) -> Option<Sources> {
+        let v = json::parse(text).ok()?;
+        let s = |k: &str| v.get(k).and_then(Json::as_str).map(String::from);
+        let Some(Json::Object(pairs)) = v.get("includes") else {
+            return None;
+        };
+        let pairs = pairs.iter();
+        Some(Sources {
+            name: s("name")?,
+            text: s("text")?,
+            local: s("local"),
+            cloudflare: s("cloudflare")?
+                .split(' ')
+                .map(Cidr::parse)
+                .collect::<Option<_>>()?,
+            includes: pairs
+                .map(|(k, t)| Some((k.clone(), t.as_str()?.to_string())))
+                .collect::<Option<_>>()?,
+        })
+    }
+}
+
+impl SourceLoader for Sources {
+    fn load(&self, target: &str) -> Result<String, String> {
+        let mut all = self.includes.iter();
+        all.find(|(t, _)| t == target)
+            .map(|(_, text)| text.clone())
+            .ok_or(format!("`{target}` was not part of it"))
+    }
+}
+
+/// Loads includes from disk and remembers them.
+struct Remembering {
+    disk: FsLoader,
+    seen: std::cell::RefCell<Vec<(String, String)>>,
+}
+
+impl SourceLoader for Remembering {
+    fn load(&self, target: &str) -> Result<String, String> {
+        let text = self.disk.load(target)?;
+        let mut seen = self.seen.borrow_mut();
+        if !seen.iter().any(|(t, _)| t == target) {
+            seen.push((target.to_string(), text.clone()));
+        }
+        Ok(text)
+    }
+}
+
+/// Compile `path`, and the operator's own rules with it, to an nftables ruleset
+/// with per-rule counters added.
 fn compile_ruleset(path: &Path, mode: NftMode) -> Result<CompiledRuleset, String> {
+    compile_with(path, mode, local_rules()?)
+}
+
+fn local_rules() -> Result<Option<LocalRules>, String> {
+    match std::fs::read_to_string(LOCAL_RULES) {
+        Ok(text) => Ok(Some(LocalRules {
+            name: LOCAL_RULES.into(),
+            text,
+        })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // Left out without a word, they would be missed at the next deploy.
+        Err(e) => Err(format!("{LOCAL_RULES}: {e}")),
+    }
+}
+
+fn compile_with(
+    path: &Path,
+    mode: NftMode,
+    local: Option<LocalRules>,
+) -> Result<CompiledRuleset, String> {
+    let at = |e: String| format!("{}: {e}", path.display());
+    let mut sources = Sources {
+        name: path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("policy")
+            .to_string(),
+        text: std::fs::read_to_string(path).map_err(|e| at(e.to_string()))?,
+        includes: Vec::new(),
+        local: local.map(|l| l.text),
+        cloudflare: cloudflare::current().ranges,
+    };
+    let disk = Remembering {
+        disk: FsLoader {
+            base: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+        },
+        seen: Default::default(),
+    };
+    let mut done = compile(&sources, &disk, mode)
+        .map_err(|e| format!("{e}{} failed to compile", path.display()))?;
+    sources.includes = disk.seen.into_inner();
+    done.sources = sources.uses_cloudflare().then_some(sources);
+    Ok(done)
+}
+
+/// Compile what was applied before once more.
+fn compile_sources(s: &Sources, mode: NftMode) -> Result<CompiledRuleset, String> {
+    compile(s, s, mode).map_err(|e| format!("{e}the applied policy failed to compile"))
+}
+
+fn compile(
+    sources: &Sources,
+    loader: &dyn SourceLoader,
+    mode: NftMode,
+) -> Result<CompiledRuleset, String> {
+    let mut descriptions = rule_descriptions(&sources.text);
+    let mut own = 0;
+    let local = sources.local.clone().map(|text| LocalRules {
+        name: LOCAL_RULES.into(),
+        text,
+    });
+    if let Some(l) = &local {
+        descriptions.extend(rule_descriptions(&l.text));
+        let (tokens, _) = ufw_policy_lang::lexer::tokenize(&l.text);
+        let (doc, _) = ufw_policy_lang::parser::parse(&tokens);
+        own = doc.rules.len() + doc.port_groups.len() + doc.address_groups.len();
+    }
+    descriptions.push((
+        DEFAULT_RULE.into(),
+        "No rule names this, and the policy blocks what it does not name.".into(),
+    ));
     let opts = CompileOptions {
+        local,
+        user_id: Some(outgoing::user_id),
+        cloudflare: Some(sources.cloudflare.clone()),
         platforms: vec![Platform::Linux],
         // The equivalence verifier compares three backends; enforcing on one
         // host does not need it, and skipping it keeps `apply` snappy.
@@ -884,16 +1126,13 @@ fn compile_ruleset(path: &Path, mode: NftMode) -> Result<CompiledRuleset, String
         ..Default::default()
     };
 
-    let comp = compile_file(path, &opts).map_err(|e| format!("{}: {e}", path.display()))?;
+    let comp = compile_with_loader(&sources.name, &sources.text, &opts, loader);
     let policy = match &comp.policy {
         Some(p) => p,
         None => {
             let rendered = comp.render();
             let sep = if rendered.is_empty() { "" } else { "\n" };
-            return Err(format!(
-                "{rendered}{sep}{} failed to compile",
-                path.display()
-            ));
+            return Err(format!("{rendered}{sep}"));
         }
     };
     let policy_name = policy.name.clone();
@@ -916,7 +1155,15 @@ fn compile_ruleset(path: &Path, mode: NftMode) -> Result<CompiledRuleset, String
         policy_name,
         revision,
         policy_json,
-        descriptions: rule_descriptions(path),
+        descriptions,
+        own,
+        own_notes: comp
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == codes::UNUSED_DEFINITION && d.message.contains(LOCAL_RULES))
+            .map(|d| d.message.clone())
+            .collect(),
+        sources: None,
     })
 }
 
@@ -924,11 +1171,8 @@ fn compile_ruleset(path: &Path, mode: NftMode) -> Result<CompiledRuleset, String
 /// rules do not carry descriptions — the kernel has no use for prose — but
 /// the dashboard does: it is the author's own words for *why* the rule
 /// exists. Best-effort: a rule from an `include:` file simply has none.
-fn rule_descriptions(path: &Path) -> Vec<(String, String)> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let (tokens, _) = ufw_policy_lang::lexer::tokenize(&text);
+fn rule_descriptions(text: &str) -> Vec<(String, String)> {
+    let (tokens, _) = ufw_policy_lang::lexer::tokenize(text);
     let (doc, _) = ufw_policy_lang::parser::parse(&tokens);
     doc.rules
         .iter()

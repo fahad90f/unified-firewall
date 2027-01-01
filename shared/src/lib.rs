@@ -9,6 +9,7 @@
 //!
 //! | Module | Contract |
 //! |---|---|
+//! | [`cloudflare`] | Cloudflare's address ranges, and when a list of them is good enough to use |
 //! | [`constants`] | Magic numbers, limits, endpoint names — mirrored in the C and Swift kernel components |
 //! | [`policy_types`] | Compiled policy representation **and the reference semantics every backend must reproduce** |
 //! | [`identity_types`] | The normalized application identity model |
@@ -31,6 +32,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
 
+pub mod cloudflare;
 pub mod constants;
 pub mod hash;
 pub mod identity_types;

@@ -23,6 +23,11 @@ network_profile: {...}
 rules: [...]              # the only section that decides anything
 ```
 
+The address group `cloudflare-ips` is always there, without being defined: it is the
+list of Cloudflare's ranges that this version was built with, or the newer one that
+`ufw-nft cloudflare update` has fetched. A group of that name in the policy replaces
+it. It is the only one of its kind.
+
 ## The evaluation model
 
 **This is the part to read twice.** Rules are evaluated in *stage* order:
@@ -114,6 +119,8 @@ rules:
     interfaces: [tun0, utun3]
     schedule: {...}
     rate_limit: {...}             # connection-rate cap on an allow (Linux nft)
+    user: [postgres]              # whose programs; outbound, Linux nft only (see below)
+    icmp_types: [echo-request]    # which ICMP messages an allow lets through (Linux nft)
     stateful: true                # keep a permitted flow permitted (see below)
     log: true
     tags: [baseline]
@@ -159,6 +166,63 @@ by `ufw-nft status` and the console are exact.
   all alerts together the same. That is at most about 40 MB a day for each of the
   two, per copy of the log your system keeps.
 * An `allow` rule writes nothing, whatever `log` says.
+* With `defaults: action: deny`, what no rule names is dropped by a last rule
+  called `blocked-by-default`, in both directions. It counts every packet. With
+  `defaults: log: true`, which is the default, it logs as a denial does, out of
+  the same budgets. TCP packets that are answers (ACK or RST) are counted and not
+  logged: late ones from a busy upstream look like a port scan. A scan that is
+  made of such packets is therefore not seen in the log.
+
+### Outbound rules per user
+
+```yaml
+  - id: database-talks-to-nobody
+    priority: 100
+    direction: outbound
+    action: deny
+    user: [postgres]              # names or numbers
+```
+
+The rule is about connections that a program of that local user opens. In nftables
+it is `meta skuid`. What to know about it:
+
+* It needs `direction: outbound`. A packet that arrives belongs to no user yet.
+* Only nftables on Linux can enforce it. Compiling such a policy for Windows,
+  macOS, the daemon or the kernel module is an error (E0213), because without its
+  user the rule would apply to everybody.
+* `ufw-nft` puts the user's number in the ruleset and refuses a name that this host
+  does not know. Apply again after you recreate a user.
+* It decides who may *start* a connection. Answers to a connection that somebody
+  opened to a service here go out whoever runs the service.
+* A packet of no program (sent by the kernel, or forwarded) matches no `user:`.
+* It does not hold back a program that runs as root, or one that can get another
+  user's program to connect for it. A name server on this host is such a program:
+  whoever may ask it can send small amounts of data out in the questions.
+
+`ufw-nft learn` notes which user connects where and proposes such rules. It never
+blocks (`cli/tests/user_rules_netns.rs`).
+
+### ICMP by type
+
+```yaml
+  - id: allow-icmpv6-in
+    direction: inbound
+    action: allow
+    protocol: icmpv6              # or icmp
+    icmp_types: [packet-too-big, nd-neighbor-solicit, 128]
+```
+
+Without `icmp_types:` a rule for `icmp` or `icmpv6` is about every type, including
+redirects, which change where a host sends its traffic. The names are those of
+`nft`, and a number works too. A name can mean another number in the other
+protocol, so a rule needs one `protocol:`.
+
+It applies only to an `allow`. Like a rate limit, only nftables on Linux enforces
+it: the other backends allow every type, and the analyzer says so (`N0406`).
+
+Errors that belong to a connection this host permitted ("port unreachable", "too
+big") come in as part of it, and so does the answer to a ping. IPv6 neighbour and
+router discovery belongs to no connection and needs its rule in both directions.
 
 ### Endpoints
 
@@ -348,6 +412,8 @@ every consumer used in full would not be worth sharing.
 | `N0402` | Rules offloaded to the eBPF fast path |
 | `N0403` | A perimeter-crossing allow was lowered to `allow-inspect` |
 | `N0404` | Rules needing payload inspection, against the 32 KiB budget |
+| `N0405` | A rate limit, which only nftables on Linux enforces |
+| `N0406` | `icmp_types:`, which only nftables on Linux tells apart |
 
 `--deny-warnings` turns warnings into a nonzero exit, for CI. Notes never do:
 `N0404` fires on any policy that inspects payload at all, and making that fail

@@ -1,0 +1,15 @@
+[Unit]
+Description=Unified Firewall — compare the list of Cloudflare's addresses every day
+Documentation=https://github.com/fahad90fa/Firewall
+
+# Installed but off. For a server behind Cloudflare:
+#   sudo systemctl enable --now ufw-cloudflare.timer
+[Timer]
+# Cloudflare puts a range on the list before it uses it, so once a day is enough.
+# At a different time on every server.
+OnCalendar=daily
+RandomizedDelaySec=12h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

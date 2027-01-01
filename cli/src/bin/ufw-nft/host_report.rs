@@ -14,13 +14,15 @@ use ufw_shared::policy_types::{
     Action, Cidr, CompiledPolicy, Decision, Direction, FlowContext, PortMatch, Protocol, RatePer,
 };
 
+use crate::cloudflare;
 use crate::dashboard::services;
+use crate::outgoing::{self, GitRemote};
 use crate::ssh_guard::route_towards;
-use crate::{compile_ruleset, loaded_ruleset, nft_run, state, CompiledRuleset};
+use crate::{compile_ruleset, loaded_ruleset, nft_run, state, CompiledRuleset, LOCAL_RULES};
 
 /// Ordinary public addresses, to stand for "somebody on the internet". The first
 /// that the rules do not single out is used. Nothing is ever sent to them.
-const STRANGERS_V4: [&str; 4] = [
+pub const STRANGERS_V4: [&str; 4] = [
     "45.33.32.156",
     "93.184.216.34",
     "185.199.108.153",
@@ -28,8 +30,9 @@ const STRANGERS_V4: [&str; 4] = [
 ];
 const STRANGERS_V6: [&str; 3] = ["2a01:4f8::1", "2600:1406::1", "2a00:1450::1"];
 
-/// The report on loading `new`, ready to print.
-pub fn report(new: &CompiledRuleset) -> String {
+/// The report on loading `new`, ready to print. `git`: see
+/// [`outgoing::git_over_ssh`]; `None` if the operator named no folder.
+pub fn report(new: &CompiledRuleset, git: Option<&BTreeSet<GitRemote>>) -> String {
     let ufw = Ufw::read();
     let after = Rules::of(&new.policy, mode_of(new.packet_only), ufw.as_ref());
     let loaded = loaded_now();
@@ -71,7 +74,14 @@ pub fn report(new: &CompiledRuleset) -> String {
         });
     }
 
-    let mut out = String::from("What this changes on this host:\n\n");
+    let mut out = String::from("What this changes on this host");
+    if new.own > 0 {
+        out.push_str(&format!(",\nwith your own rules from {LOCAL_RULES}"));
+    }
+    out.push_str(":\n\n");
+    for note in &new.own_notes {
+        out.push_str(&format!("  note: {note}\n\n"));
+    }
     if table.len() == 1 {
         out.push_str("  No program here listens for connections from other machines.\n");
     } else {
@@ -94,7 +104,169 @@ pub fn report(new: &CompiledRuleset) -> String {
         after.outgoing(&outside)
     ));
     out.push_str(&advice);
+    out.push_str(&stopped_on_the_way_out(&after, &outside, git));
+    if new.sources.is_some() {
+        out.push_str(&format!(
+            "\n  Cloudflare's addresses: the list is as of {}. {}\n",
+            cloudflare::current().as_of,
+            cloudflare::update_hint()
+        ));
+    }
     out.push_str(&other_firewalls(ufw.as_ref()));
+    out
+}
+
+/// Who on the internet gets through to something, as the rules are now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    Anyone,
+    Some,
+    Nobody,
+}
+
+/// A program that listens on more than 127.0.0.1.
+pub struct Offered {
+    /// "5432/tcp"
+    pub name: String,
+    pub port: u16,
+    pub udp: bool,
+    pub programs: BTreeSet<String>,
+    pub pids: BTreeSet<u32>,
+    pub addrs: BTreeSet<IpAddr>,
+    /// `None` if the loaded rules cannot be told.
+    pub now: Option<Reach>,
+}
+
+pub fn offered() -> Vec<Offered> {
+    let ufw = Ufw::read();
+    let loaded = loaded_now();
+    let rules = match &loaded {
+        Loaded::Nothing => Some(Rules {
+            own: None,
+            ufw: ufw.as_ref(),
+        }),
+        Loaded::This(c) => Some(Rules::of(&c.policy, mode_of(c.packet_only), ufw.as_ref())),
+        Loaded::Unknown => None,
+    };
+    let outside = Outside::new(rules.iter(), ufw.as_ref());
+    let services = listening().into_iter();
+    services
+        .map(|s| Offered {
+            now: rules.as_ref().map(|r| match r.who(&s, &outside) {
+                Who::Anyone(_) => Reach::Anyone,
+                Who::Only(..) => Reach::Some,
+                Who::Nobody { .. } => Reach::Nobody,
+            }),
+            name: s.name(),
+            port: s.port,
+            udp: s.proto == Protocol::Udp,
+            programs: s.programs,
+            pids: s.pids,
+            addrs: s.addrs,
+        })
+        .collect()
+}
+
+/// What leaves this host now, or would at the next deploy, and could no longer.
+fn stopped_on_the_way_out(
+    after: &Rules,
+    outside: &Outside,
+    git: Option<&BTreeSet<GitRemote>>,
+) -> String {
+    /// How many to print: a list nobody reads helps nobody.
+    const SHOWN: usize = 15;
+    let goes = |proto, p: &Peer, port, user: Option<u32>| {
+        after
+            .own_says(proto, Direction::Outbound, p, p.here, port, user)
+            .is_some()
+    };
+    // Where a packet to somebody would leave, asked once per address.
+    let mut ways: BTreeMap<IpAddr, Option<Peer>> = BTreeMap::new();
+    let mut lines: BTreeSet<String> = BTreeSet::new();
+    for c in outgoing::connections() {
+        if ways.len() >= 500 {
+            break;
+        }
+        let way = ways.entry(c.to).or_insert_with(|| Peer::new(c.to));
+        let Some(peer) = way.as_ref() else { continue };
+        let proto = if c.proto == "tcp" {
+            Protocol::Tcp
+        } else {
+            Protocol::Udp
+        };
+        if !goes(proto, peer, c.port, Some(c.uid)) {
+            lines.insert(format!(
+                "    {} (user {})  to  {} port {}/{}\n",
+                c.program, c.user, c.to, c.port, c.proto
+            ));
+        }
+    }
+
+    let mut out = String::new();
+    if !lines.is_empty() {
+        out.push_str(
+            "\n  Open right now, and something this policy would stop the next time it connects:\n",
+        );
+        out.extend(lines.iter().take(SHOWN).map(String::as_str));
+        if lines.len() > SHOWN {
+            out.push_str(&format!("    and {} more\n", lines.len() - SHOWN));
+        }
+    }
+    let to_anyone = |port, user| {
+        outside
+            .strangers
+            .iter()
+            .any(|p| goes(Protocol::Tcp, p, port, user))
+    };
+    let blocked: Vec<&GitRemote> = git
+        .into_iter()
+        .flatten()
+        .filter(|r| {
+            let known = outgoing::addresses_of(&r.host);
+            let ways: Vec<Peer> = known.into_iter().filter_map(Peer::new).collect();
+            // By the one it belongs to, which is who fetches into it.
+            let by = Some(r.owner);
+            !if ways.is_empty() {
+                to_anyone(r.port, by)
+            } else {
+                ways.iter().any(|p| goes(Protocol::Tcp, p, r.port, by))
+            }
+        })
+        .collect();
+    if !blocked.is_empty() {
+        out.push_str(
+            "\n  Git over SSH, which this policy would stop. A deploy that fetches from there fails:\n",
+        );
+        for r in blocked.iter().take(SHOWN) {
+            out.push_str(&format!(
+                "    {}  {}  (port {})\n",
+                r.folder.display(),
+                r.url,
+                r.port
+            ));
+        }
+        if blocked.len() > SHOWN {
+            out.push_str(&format!("    and {} more\n", blocked.len() - SHOWN));
+        }
+    } else if let Some(all) = git {
+        out.push_str(&match all.len() {
+            0 => "\n  No git repository that uses SSH was found in the folders you named.\n".into(),
+            n => format!(
+                "\n  Git over SSH: {n} found in the folders you named, all still reachable.\n"
+            ),
+        });
+    } else if !outside.strangers.is_empty() && !to_anyone(22, None) {
+        out.push_str(
+            "\n  Does this server fetch its code with git over SSH (git@...)? This policy would\n  \
+             stop that. To find out, name the folders:  --git-in /srv --git-in /home\n",
+        );
+    }
+    if !lines.is_empty() || !blocked.is_empty() {
+        out.push_str(&format!(
+            "  For what is needed, add a rule to {LOCAL_RULES}\n  \
+             (examples are in it; upgrades never change that file), and check again.\n"
+        ));
+    }
     out
 }
 
@@ -196,7 +368,7 @@ impl<'a> Rules<'a> {
             let Some(to) = s.address_for(from) else {
                 return false;
             };
-            let own = self.own_says(s.proto, Direction::Inbound, from, to, s.port);
+            let own = self.own_says(s.proto, Direction::Inbound, from, to, s.port, None);
             let ufw = self
                 .ufw
                 .map_or(true, |u| u.lets_in(s.proto, s.port, from, to));
@@ -234,6 +406,7 @@ impl<'a> Rules<'a> {
         peer: &Peer,
         here: IpAddr,
         port: u16,
+        user: Option<u32>,
     ) -> Option<String> {
         let Some((policy, model)) = &self.own else {
             return Some(String::new());
@@ -244,6 +417,8 @@ impl<'a> Rules<'a> {
         };
         let mut flow = FlowContext::new(&policy.network_profile, direction, proto, src, dst);
         flow.interface = peer.interface.as_deref();
+        let user = user.map(|u| u.to_string());
+        flow.user = user.as_deref();
         let d = model.decide(&flow);
         if !d.carries_a_session {
             return None;
@@ -275,13 +450,29 @@ impl<'a> Rules<'a> {
         };
         let goes = |proto, port| {
             outside.strangers.iter().any(|p| {
-                self.own_says(proto, Direction::Outbound, p, p.here, port)
+                self.own_says(proto, Direction::Outbound, p, p.here, port, None)
                     .is_some()
             })
         };
+        let accounts = outgoing::accounts();
+        let own_rules: BTreeSet<String> = policy
+            .rules
+            .iter()
+            .flat_map(|r| &r.users)
+            .map(|u| {
+                let a = u.parse().ok().and_then(|n: u32| accounts.get(&n));
+                a.map_or_else(|| u.clone(), |a| a.name.clone())
+            })
+            .collect();
+        let users = if own_rules.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<String> = own_rules.into_iter().collect();
+            format!(" (with rules of their own: {})", names.join(", "))
+        };
         // A port nobody names says what happens to everything that is not named.
         if goes(Protocol::Tcp, 49_999) {
-            return "anywhere, except what a rule denies".into();
+            return format!("anywhere, except what a rule denies{users}");
         }
         let ports: BTreeSet<u16> = policy
             .rules
@@ -292,10 +483,10 @@ impl<'a> Rules<'a> {
             .filter(|p| !matches!(p, 67 | 547)) // DHCP: part of having an address
             .collect();
         if ports.is_empty() {
-            return "nowhere".into();
+            return format!("nowhere{users}");
         }
         let ports: Vec<String> = ports.iter().map(u16::to_string).collect();
-        format!("only to ports {}", ports.join(" "))
+        format!("only to ports {}{users}", ports.join(" "))
     }
 }
 
@@ -384,6 +575,7 @@ struct Service {
     proto: Protocol,
     port: u16,
     programs: BTreeSet<String>,
+    pids: BTreeSet<u32>,
     /// The addresses it listens on; `0.0.0.0` and `::` for all of them.
     addrs: BTreeSet<IpAddr>,
 }
@@ -438,9 +630,11 @@ fn listening() -> Vec<Service> {
             proto,
             port: l.port,
             programs: BTreeSet::new(),
+            pids: BTreeSet::new(),
             addrs: BTreeSet::new(),
         });
         s.programs.insert(l.process.unwrap_or_else(|| "?".into()));
+        s.pids.extend(l.pid);
         s.addrs.insert(addr);
     }
     found.into_values().collect()

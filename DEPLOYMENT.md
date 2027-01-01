@@ -85,16 +85,17 @@ Custom domain: Vercel → Project → Settings → Domains.
 
 ## 3. The firewall `.deb`
 
-Built by [`build/linux/build-deb.sh`](build/linux/build-deb.sh) and served from
-the site at `/downloads/unified-firewall_<version>_amd64.deb`. On install it runs
+Built by [`build/linux/release-deb.sh`](build/linux/release-deb.sh) and served from
+the site at `/downloads/unified-firewall_<version>_amd64.deb`. CI builds it again
+from the source and fails if the two differ. On install it runs
 in monitor mode, and **no rules are loaded without an activated license** (gating
 is on because the package ships `/etc/unified-firewall/license.conf`).
 
 ```sh
-sudo apt install ./unified-firewall_0.1.0_amd64.deb
+sudo apt install ./unified-firewall_<version>_amd64.deb
 sudo firewall license activate <KEY>       # node-locks this machine
 firewall license status
-sudo firewall check web_server_behind_proxy   # what would open and close here
+sudo firewall check web_server_behind_proxy --git-in /srv   # what would open, close and stop here
 sudo firewall apply web_server_behind_proxy   # over SSH: on trial until `confirm`
 ```
 

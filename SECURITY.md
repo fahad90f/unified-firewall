@@ -42,7 +42,7 @@ blocks is a vulnerability in the operator.
 | --- | --- | --- |
 | **L3/L4 packet policy** | one `nftables` table (`inet ufw`), compiled from your policy | **Enforces today.** No kernel module required. |
 | **Identity-aware / DPI** | ring-0 kernel module (`ufw.ko`) + eBPF, policy over netlink | **Available via the shipped module source**, off by default: no installer builds it unless asked (`UFW_KMOD=1`, or `dkms install`). Not externally audited — see below. |
-| **Detection** (IDS/IPS sigs, WAF, egress anomaly, port-scan, C2 beaconing, brute-force, DNS-tunnel, honeypot/deception, JA3/JA4) | user-space daemon + console | Detects and logs; enforcement of a detection is a separate, opt-in response. The WAF (`ufw-waf`) sees only what your web server sends through it, is not started by the installers and reports by default instead of blocking. Its efficacy is **measured** (27 of 29 attacks, 0 of 13 harmless requests, on a small corpus of our own) — see `docs/design/detection-efficacy.md`. |
+| **Detection** (IDS/IPS sigs, WAF, egress anomaly, port-scan, C2 beaconing, brute-force, DNS-tunnel, honeypot/deception, JA3/JA4) | user-space daemon + console | Detects and logs; enforcement of a detection is a separate, opt-in response. The WAF (`ufw-waf`) sees only what your web server sends through it, is not started by the installers and reports by default instead of blocking. It undoes JSON escapes, repeated URL encoding and gzip, deflate or Brotli before it compares; what it still does not see is listed in `docs/deployment/edge_integration.md`. Its efficacy is **measured** (27 of 29 attacks, 0 of 13 harmless requests, on a small corpus of our own) — see `docs/design/detection-efficacy.md`. |
 | **Licensing / activation** | Supabase edge functions + a client node-lock | A **deterrent**, not DRM (see `website/LICENSING.md`). |
 
 The packet layer is real enforcement: after `firewall apply`, the kernel filters
@@ -57,6 +57,12 @@ at that moment, and over SSH it loads a default-deny policy only on trial, until
 `ufw-nft confirm`. Tested with real packets in network namespaces
 (`cli/tests/server_policy_netns.rs`), over IPv4. This protects the logins it can
 see: it cannot know about an address you will connect from tomorrow.
+
+**Outbound rules per user.** `user:` limits what the programs of one local user can
+connect to, such as nothing at all for the database. Tested with real packets
+(`cli/tests/user_rules_netns.rs`), over IPv4. It is off until you write such a
+rule. It does not hold back a program that runs as root, and it does not look at
+what is sent to an address that the program may reach.
 
 **Ports published by Docker are not covered.** There are rules for traffic that
 ends on this host and for traffic that starts there, none for what is forwarded.
@@ -146,5 +152,15 @@ been received yet — this section is where reporters will be listed as they are
   auto-response engine or the honeypot. `cli/tests/console_access_netns.rs`
   tests each of these. Do not expose the console; if you must, front it with the mTLS +
   RBAC build (`--features tls`) and an SSH tunnel — never a bare port.
+- `firewall audit` finds a few things that often go wrong beside a firewall. It is not
+  a review of the server, and nothing found does not mean secure.
+- Whoever has the address of a webhook can write to that channel. `firewall alerts`
+  keeps it in `/etc/unified-firewall/alerts-webhook`, readable by root only, hands it
+  to `curl` over its standard input and never prints it, not in an error either
+  (`cli/tests/alerts_netns.rs`). Alerts help against what happens before somebody is
+  root on the host, not after: root can turn them off.
+- `firewall status` and the alerts compare the loaded rules with the applied policy.
+  They look at this firewall's own table. Another table that drops or counts more is
+  not a change to it.
 - The licensing signing secret and the Supabase service-role key are
   **server-side only** and never shipped in the client or the `.deb`.

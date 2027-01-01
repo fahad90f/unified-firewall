@@ -161,6 +161,8 @@ pub mod codes {
     pub const RULE_ID_COLLISION: &str = "E0210";
     pub const CYCLIC_REFERENCE: &str = "E0211";
     pub const BAD_TIME_RANGE: &str = "E0212";
+    /// `user:` somewhere that cannot tell users apart.
+    pub const USER_NOT_AVAILABLE: &str = "E0213";
 
     // Warnings
     pub const UNREACHABLE_RULE: &str = "W0300";
@@ -189,6 +191,8 @@ pub mod codes {
     /// which teaches operators to turn the flag off.
     pub const DPI_BUFFER_BUDGET: &str = "N0404";
     pub const RATE_LIMIT_PLATFORM: &str = "N0405";
+    /// `icmp_types:` in a policy that is not only for nftables.
+    pub const ICMP_TYPES_PLATFORM: &str = "N0406";
 }
 
 /// One diagnostic.
@@ -257,10 +261,13 @@ impl Diagnostic {
             self.code,
             self.message
         ));
-        out.push_str(&format!(
-            "  --> {}:{}:{}\n",
-            source.name, self.span.line, self.span.col
-        ));
+        // Line 0: not about any place in this file.
+        if self.span.line > 0 {
+            out.push_str(&format!(
+                "  --> {}:{}:{}\n",
+                source.name, self.span.line, self.span.col
+            ));
+        }
         render_snippet(&mut out, source, self.span, self.label.as_deref());
         for (span, label) in &self.secondary {
             out.push_str(&format!(

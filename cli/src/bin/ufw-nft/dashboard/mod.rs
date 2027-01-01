@@ -12,7 +12,7 @@
 
 mod attacks;
 mod beacon;
-mod bounded;
+pub mod bounded;
 mod contain;
 mod daemon;
 mod events;
@@ -28,7 +28,7 @@ mod pcap;
 mod ports;
 mod rbac;
 mod respond;
-mod ruleset;
+pub mod ruleset;
 pub mod services;
 mod threatintel;
 mod tls;
@@ -145,7 +145,7 @@ pub fn serve(bind: &str, tls_opts: &TlsOptions) -> Result<(), String> {
 const NEEDS_TOKEN: &str = "{\"ok\":false,\"needs_token\":true,\"error\":\"this needs the \
                            console token: sudo cat /etc/unified-firewall/console-token\"}";
 
-fn is_root() -> bool {
+pub fn is_root() -> bool {
     std::fs::read_to_string("/proc/self/status")
         .map(|s| s.lines().any(|l| l.starts_with("Uid:\t0\t")))
         .unwrap_or(false)

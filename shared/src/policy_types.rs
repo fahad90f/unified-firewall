@@ -1479,6 +1479,15 @@ pub struct CompiledRule {
     /// A connection-rate cap, enforced at the nftables layer on Linux. Carried
     /// to the backend artifacts but not over the module wire (see [`RateLimit`]).
     pub rate_limit: Option<RateLimit>,
+    /// Local users whose programs the rule is about, as names or decimal ids.
+    /// Empty means everybody. Like `rate_limit` it reaches the nftables artifact
+    /// and not the module wire, but unlike that it decides what matches, so the
+    /// compiler refuses it for everything except nftables on Linux.
+    pub users: Vec<String>,
+    /// The message types an ICMP or ICMPv6 `allow` is about; empty means all. Like
+    /// `rate_limit` it reaches the nftables artifact only, and elsewhere the rule
+    /// allows every type. A [`FlowContext`] does not know the type either.
+    pub icmp_types: Vec<u8>,
 }
 
 impl CompiledRule {
@@ -1505,6 +1514,8 @@ impl CompiledRule {
             ebpf_eligible: false,
             tags: Vec::new(),
             rate_limit: None,
+            users: Vec::new(),
+            icmp_types: Vec::new(),
         }
     }
 
@@ -1514,6 +1525,7 @@ impl CompiledRule {
             && self.dpi.is_none()
             && self.schedule.is_none()
             && self.interfaces.is_empty()
+            && self.users.is_empty()
     }
 
     /// Whether every predicate in this rule matches the given flow.
@@ -1559,6 +1571,11 @@ impl CompiledRule {
                 }
                 None => return false,
             }
+        }
+        // A packet that belongs to no program here (forwarded, or sent by the kernel
+        // itself) has no user, and so is not somebody else's either.
+        if !self.users.is_empty() && !ctx.user.is_some_and(|u| self.users.iter().any(|x| x == u)) {
+            return false;
         }
         if let Some(win) = &self.schedule {
             match ctx.minute_of_week {
@@ -1718,6 +1735,8 @@ impl CompiledRule {
             // Not on the wire: rate limiting is enforced at the nftables layer,
             // not by the module, so a decoded rule never carries one.
             rate_limit: None,
+            users: Vec::new(),
+            icmp_types: Vec::new(),
         })
     }
 
@@ -2026,6 +2045,9 @@ pub struct CompiledPolicy {
     pub name: String,
     /// Applied when no rule reaches a terminal action.
     pub default_action: Decision,
+    /// `defaults.log`, for what the default action decides. Like a rule's
+    /// `rate_limit` it reaches the nftables artifact, not the module wire.
+    pub log_default: bool,
     pub rules: Vec<CompiledRule>,
     pub network_profile: NetworkProfile,
     /// SHA-256 over the canonical encoding of everything above. Both sides of
@@ -2040,6 +2062,7 @@ impl CompiledPolicy {
             revision: 0,
             name: name.into(),
             default_action,
+            log_default: false,
             rules: Vec::new(),
             network_profile: NetworkProfile::default(),
             ruleset_hash: [0u8; 32],
@@ -2083,6 +2106,16 @@ impl CompiledPolicy {
         for r in &self.rules {
             r.encode(w);
         }
+        // Never on the wire (see `CompiledRule::users`), but two policies that
+        // differ in nothing else are still two policies to the hash.
+        for r in self.rules.iter().filter(|r| !r.users.is_empty()) {
+            w.u32(r.id);
+            r.users.iter().for_each(|u| w.string(u));
+        }
+        for r in self.rules.iter().filter(|r| !r.icmp_types.is_empty()) {
+            w.u32(r.id);
+            w.raw(&r.icmp_types);
+        }
         w.raw(&self.ruleset_hash);
     }
 
@@ -2116,6 +2149,7 @@ impl CompiledPolicy {
             revision,
             name,
             default_action,
+            log_default: false,
             rules,
             network_profile,
             ruleset_hash,
@@ -2227,6 +2261,8 @@ pub struct FlowContext<'a> {
     pub interface: Option<&'a str>,
     /// Minutes since Monday 00:00 local time, for scheduled rules.
     pub minute_of_week: Option<u16>,
+    /// The local user whose program sends this, as [`CompiledRule::users`] has it.
+    pub user: Option<&'a str>,
 }
 
 impl<'a> FlowContext<'a> {
@@ -2251,6 +2287,7 @@ impl<'a> FlowContext<'a> {
             dpi: None,
             interface: None,
             minute_of_week: None,
+            user: None,
         }
     }
 

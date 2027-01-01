@@ -6,7 +6,7 @@
   <a href="https://github.com/fahad90fa/Firewall/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/fahad90fa/Firewall/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-38bdf8?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux%20%C2%B7%20macOS-cbd5e1?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-1241%20passing-34d399?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-1343%20passing-34d399?style=flat-square">
   <img alt="Runtime dependencies" src="https://img.shields.io/badge/runtime%20deps-0-38bdf8?style=flat-square">
   <img alt="Language" src="https://img.shields.io/badge/Rust-stable-dea584?style=flat-square">
 </p>
@@ -144,14 +144,39 @@ sudo firewall confirm                         # from a second SSH session, to ke
 [`policies/server/web_server_behind_proxy.yaml`](policies/server/web_server_behind_proxy.yaml)
 opens 80 and 443 to Cloudflare's address ranges only, rate limits SSH per source
 address, and allows outbound DNS, NTP, HTTP and HTTPS. It needs no kernel module.
+The policy, the WAF and the console share one list of those ranges;
+`sudo firewall cloudflare update` fetches and checks the current one, and a timer
+that is off by default does so every day.
 Read the comments at the top of the file first: they say what it will block.
+
+Each application can be limited to what it needs: an outbound rule with
+`user: [postgres]` applies to the programs of that user only, and
+`sudo firewall learn start` notes who connects where and proposes such rules. In
+`cli/tests/user_rules_netns.rs` a program of the database user cannot connect out
+and the web application still can.
+
+What no rule names is dropped, counted and logged as `blocked-by-default`, so a
+scan of ports that nothing here mentions reaches the port-scan detector
+(`cli/tests/log_volume_netns.rs`).
+
+Before you load it, ask what it would stop on your server:
+
+```sh
+sudo firewall check web_server_behind_proxy --git-in /srv
+```
+
+That also lists the outgoing connections that are open at that moment and would be
+stopped the next time, and git repositories in the folders you name that fetch over
+SSH, which this policy does not let out. Rules that only your server needs go in
+`/etc/unified-firewall/local-rules.yaml`. They are added to every policy you load,
+and an upgrade never changes that file. The rule for git is ready in it
+(`cli/tests/outgoing_netns.rs`).
 
 Before anything changes, `apply` checks every SSH login that is open at that
 moment and refuses a policy that would cut one off. Over SSH, a default-deny
 policy then runs on trial: without `confirm` in time, the previous rules come
 back. `cli/tests/server_policy_netns.rs` proves both with real packets, in
-network namespaces, over IPv4. The IPv6 rules are checked by nft's own parser
-only.
+network namespaces, over IPv4 and over IPv6.
 
 ### Next to other firewalls
 
@@ -202,6 +227,15 @@ faked green (see [`docs/design/advanced_detection_status.md`](docs/design/advanc
   (see access control below). Your proxy's ranges
   (`/etc/unified-firewall/never-block.conf`), the gateway and whoever is logged
   in over SSH can never be blocked.
+- **Alerts to a webhook** (Discord's format, or plain JSON), off until you set one:
+  rules that something else changed or removed, a service that stopped, an SSH login
+  from a new address, a wave of attacks. Limited in number, without the contents of
+  any request. It can also load the applied rules again. See
+  [`docs/deployment/monitoring.md`](docs/deployment/monitoring.md#alerts-to-your-phone).
+- **Host check.** `firewall audit` only reads, and reports what a firewall cannot fix:
+  SSH logins with a password or as root, programs and Docker ports open to everyone,
+  missing security updates, old backups. One sentence and one command for each. See
+  [`policies/server/README.md`](policies/server/README.md#what-no-policy-can-fix).
 - **IDS/IPS engine.** A Suricata-subset rule engine over the event stream, plus
   the in-kernel DPI signature set the daemon compiles and ships as a table.
 - **Beaconing detection.** Flags command-and-control callbacks by the regularity
@@ -339,7 +373,7 @@ port configured as encrypted.
 
 ## Status
 
-Every layer above the kernel boundary is implemented and tested: **1012 tests**
+Every layer above the kernel boundary is implemented and tested: **1343 tests**
 covering the compiler, the daemon, the CLI, the wire protocol and end-to-end
 scenarios, plus ABI checks that compile the generated C against the kernel's own
 headers, a differential fuzzer, and a deterministic 1000-host rollout simulation.

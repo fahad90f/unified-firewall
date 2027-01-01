@@ -30,7 +30,9 @@ use ufw_daemon::signatures::{load_dir, Severity};
 use ufw_daemon::telemetry::{atomic_write, WAF_STATUS_PATH};
 use ufw_daemon::tls::{MaybeTls, TlsAcceptor, TlsConfig};
 use ufw_daemon::waf::WafEngine;
+use ufw_daemon::waf_limits::{self, Limit};
 use ufw_daemon::waf_proxy::{now_unix, Config, Exception, Proxy};
+use ufw_shared::cloudflare::{List, NAME as CLOUDFLARE, UPDATED};
 use ufw_shared::policy_types::Cidr;
 
 /// Enough for the buffers and the parsers; 2 MB for each idle connection is not
@@ -43,7 +45,43 @@ struct Options {
     status_file: String,
     tls: Option<TlsConfig>,
     block_at: Severity,
+    /// The trusted proxies that the configuration writes out, if it names
+    /// Cloudflare's list besides them: that one can change while this runs.
+    beside_cloudflare: Option<Vec<Cidr>>,
     proxy: Config,
+}
+
+/// Cloudflare's ranges, read again whenever `ufw-nft cloudflare update` has written
+/// new ones.
+struct CloudflareList(Option<String>);
+
+impl CloudflareList {
+    /// The ranges, and what is wrong with the file if it cannot be used.
+    fn ranges(&self) -> (Vec<Cidr>, Option<String>) {
+        let (list, problem) = List::current(self.0.as_deref());
+        (list.ranges, problem)
+    }
+
+    fn read() -> Self {
+        CloudflareList(std::fs::read_to_string(UPDATED).ok())
+    }
+
+    /// The new ranges, if the file has changed and is good. A damaged one changes
+    /// nothing.
+    fn news(&mut self) -> Option<Vec<Cidr>> {
+        let now = CloudflareList::read();
+        if now.0 == self.0 {
+            return None;
+        }
+        *self = now;
+        match self.ranges() {
+            (ranges, None) => Some(ranges),
+            (_, Some(problem)) => {
+                eprintln!("ufw-waf: {problem}. The ranges stay as they are.");
+                None
+            }
+        }
+    }
 }
 
 fn write_status(path: &str, proxy: &Proxy, block: bool, signatures: usize) -> std::io::Result<()> {
@@ -57,6 +95,12 @@ fn write_status(path: &str, proxy: &Proxy, block: bool, signatures: usize) -> st
     w.u64_field("requests", c.requests.load(Ordering::Relaxed));
     w.u64_field("flagged", c.flagged.load(Ordering::Relaxed));
     w.u64_field("blocked", c.blocked.load(Ordering::Relaxed));
+    w.u64_field("uninspected", c.uninspected.load(Ordering::Relaxed));
+    w.u64_field("limited", c.limited.load(Ordering::Relaxed));
+    w.u64_field(
+        "visitors_blocked",
+        c.visitors_blocked.load(Ordering::Relaxed),
+    );
     w.u64_field("refused", c.refused.load(Ordering::Relaxed));
     w.u64_field("last_visitor_at", c.last_visitor_at.load(Ordering::Relaxed));
     w.end_object();
@@ -123,9 +167,20 @@ fn main() {
     let proxy: &'static Proxy = Box::leak(Box::new(Proxy::new(opts.proxy, engine)));
 
     let status_file = opts.status_file;
+    let beside_cloudflare = opts.beside_cloudflare;
     std::thread::spawn(move || {
         let mut told = false;
+        let mut cloudflare = CloudflareList::read();
         loop {
+            if let Some(own) = &beside_cloudflare {
+                if let Some(ranges) = cloudflare.news() {
+                    eprintln!(
+                        "ufw-waf: trusting Cloudflare's new ranges ({})",
+                        ranges.len()
+                    );
+                    proxy.trust([own.as_slice(), &ranges].concat());
+                }
+            }
             if let Err(e) = write_status(&status_file, proxy, block, signatures) {
                 if !std::mem::replace(&mut told, true) {
                     eprintln!("ufw-waf: the console will not see this: {status_file}: {e}");
@@ -190,7 +245,8 @@ OPTIONS (they win over the configuration file):
 
 ONLY IN THE FILE:
     trusted_proxies, exceptions, max_connections, header_timeout_seconds,
-    inspect_kilobytes, status_file
+    inspect_kilobytes, inspect_form_kilobytes, uninspected_forms, rate_limits,
+    block_visitor_after_attacks, block_visitor_minutes, status_file
 ";
 
 const FLAGS: &[&str] = &[
@@ -216,6 +272,11 @@ const KEYS: &[&str] = &[
     "max_connections",
     "header_timeout_seconds",
     "inspect_kilobytes",
+    "inspect_form_kilobytes",
+    "uninspected_forms",
+    "rate_limits",
+    "block_visitor_after_attacks",
+    "block_visitor_minutes",
     "status_file",
 ];
 
@@ -300,9 +361,23 @@ fn from_settings(
         (None, None) => None,
         _ => return Err("the TLS certificate and its key must be given together".into()),
     };
+    let inspect = number("inspect_kilobytes", 64, 4..=1024)?;
+    let refuse_uninspected = match file
+        .string("uninspected_forms")
+        .map_err(|e| e.to_string())?
+        .as_deref()
+    {
+        None | Some("pass") => false,
+        Some("refuse") => true,
+        Some(other) => {
+            return Err(format!(
+                "unknown `uninspected_forms = \"{other}\"`: expected `pass` or `refuse`"
+            ))
+        }
+    };
     let list = |key: &str| file.string_array(key).map_err(|e| e.to_string());
-    let trusted_proxies = list("trusted_proxies")?
-        .iter()
+    let named = list("trusted_proxies")?;
+    let mut trusted_proxies = (named.iter().filter(|s| *s != CLOUDFLARE))
         .map(|s| {
             let range = Cidr::parse(s).ok_or(format!("trusted_proxies: `{s}` is not a range"))?;
             if range.prefix() == 0 {
@@ -311,7 +386,16 @@ fn from_settings(
             }
             Ok(range)
         })
-        .collect::<Result<_, String>>()?;
+        .collect::<Result<Vec<_>, String>>()?;
+    let follows = named.iter().any(|s| s == CLOUDFLARE);
+    let beside_cloudflare = follows.then(|| trusted_proxies.clone());
+    if follows {
+        let (ranges, problem) = CloudflareList::read().ranges();
+        trusted_proxies.extend(ranges);
+        if let Some(p) = problem {
+            eprintln!("ufw-waf: {p}. The ranges that came with this version are.");
+        }
+    }
 
     Ok(Options {
         listen,
@@ -321,6 +405,7 @@ fn from_settings(
             .map_err(|e| e.to_string())?
             .unwrap_or_else(|| WAF_STATUS_PATH.to_string()),
         block_at,
+        beside_cloudflare,
         proxy: Config {
             backend,
             block,
@@ -329,7 +414,18 @@ fn from_settings(
                 .iter()
                 .map(|s| Exception::parse(s))
                 .collect::<Result<_, _>>()?,
-            inspect_bytes: number("inspect_kilobytes", 64, 4..=1024)? as usize * 1024,
+            inspect_bytes: inspect as usize * 1024,
+            inspect_form_bytes: number("inspect_form_kilobytes", inspect, 4..=8192)? as usize
+                * 1024,
+            refuse_uninspected,
+            limits: waf_limits::Settings {
+                rates: list("rate_limits")?
+                    .iter()
+                    .map(|s| Limit::parse(s))
+                    .collect::<Result<_, _>>()?,
+                after: number("block_visitor_after_attacks", 0, 0..=1000)? as u32,
+                block_for: Duration::from_secs(60 * number("block_visitor_minutes", 10, 1..=1440)?),
+            },
             max_connections: number("max_connections", 1024, 1..=100_000)? as usize,
             header_timeout: Duration::from_secs(number("header_timeout_seconds", 10, 1..=300)?),
             tls: tls.is_some(),
@@ -366,6 +462,9 @@ mod tests {
             "exceptions = [\"admin\"]",
             "exceptions = [\"/a/../b\"]",
             "max_connections = 0",
+            "uninspected_forms = \"block\"",
+            "rate_limits = [\"/login\"]",
+            "block_visitor_minutes = 0",
         ] {
             assert!(read(bad).is_err(), "{bad}");
         }
@@ -377,20 +476,20 @@ mod tests {
         let file = read_config(Path::new(path)).unwrap();
         let o = from_settings(&Default::default(), &file).unwrap();
         assert!(!o.proxy.block);
+        assert!(o.proxy.limits.rates.is_empty() && o.proxy.limits.after == 0);
         assert!(o.listen.starts_with("127.0.0.1:"), "{}", o.listen);
-        // Cloudflare's ranges are the ones on the never-block list.
-        let ranges = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../build/linux/never-block.conf"
-        ))
-        .unwrap();
-        let mut n = 0;
-        for line in ranges.lines().map(str::trim) {
-            if let Some(range) = Cidr::parse(line) {
-                assert!(o.proxy.trusted_proxies.contains(&range), "{line}");
-                n += 1;
-            }
-        }
-        assert_eq!(n, 22);
+        // Itself and Cloudflare, whose ranges are the ones everybody here uses.
+        let own = ["127.0.0.1", "::1"].map(|a| Cidr::parse(a).unwrap());
+        let all = [&own[..], &List::shipped().ranges].concat();
+        assert_eq!(o.proxy.trusted_proxies, all);
+        assert_eq!(all.len(), 2 + 22);
+        assert_eq!(o.beside_cloudflare.as_deref(), Some(&own[..]));
+    }
+
+    #[test]
+    fn without_cloudflare_only_what_is_written_is_trusted() {
+        let o = read("trusted_proxies = [\"127.0.0.1\"]").unwrap();
+        assert_eq!(o.proxy.trusted_proxies.len(), 1);
+        assert!(o.beside_cloudflare.is_none());
     }
 }

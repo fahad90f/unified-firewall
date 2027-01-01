@@ -30,6 +30,8 @@ jobs:
       # same kind of cfg-gated code and gets the same treatment: build, test, and
       # lint it in the configuration that actually compiles rustls in.
       - run: cargo test -p ufw-cli --features tls
+      # How long the WAF takes means something only in the build people get.
+      - run: cargo test --release -p ufw-daemon --test waf_disguise
       - run: cargo clippy -p ufw-cli --all-targets --features tls -- -D warnings
       - run: make policies
       # A CycloneDX SBOM straight from the committed lockfile — reproducible,
@@ -186,7 +188,8 @@ jobs:
         env:
           UFW_NETNS_REQUIRE: "1"
         run: |
-          sudo -E env "PATH=$PATH" cargo test -p ufw-cli --test host_report_netns --test license_netns
+          sudo -E env "PATH=$PATH" cargo test -p ufw-cli --test host_report_netns --test license_netns --test outgoing_netns --test user_rules_netns --test cloudflare_list_netns --test alerts_netns --test audit_netns
+          sudo -E env "PATH=$PATH" cargo test -p ufw-daemon --test waf_cloudflare_netns
           sudo -E env "PATH=$PATH" cargo test -p ufw-daemon --test shipped_config
       - name: Real-packet enforcement in a throwaway netns
         env:
@@ -204,6 +207,24 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo build --release -p ufw-cli -p ufw-daemon
       - run: tests/container/install.sh
+
+  # The last version before 0.2.0 on a server whose owner has changed its settings and
+  # rules: after the upgrade they are the same, and an open SSH login is still open.
+  upgrade:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the earlier version is built from git
+      - run: cargo build --release -p ufw-cli -p ufw-daemon
+      - run: tests/container/install.sh upgrade
+
+  # The package that the website offers is what this source makes, byte for byte.
+  website-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: build/linux/release-deb.sh --check
 
   # The licence server signs nothing without a secret of its own.
   licence-server:

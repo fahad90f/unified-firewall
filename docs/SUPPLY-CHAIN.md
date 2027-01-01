@@ -15,6 +15,12 @@ transitive crates) are pulled in **only** by the opt-in `tls` feature, used
 when the WAF terminates real HTTPS (`--features tls`). The installer never
 enables it, so a stock install stays dependency-free.
 
+One piece of data is not ours: the word list of the Brotli format
+(`daemon/src/unpack/brotli_dictionary.bin`), which every Brotli decoder needs. It
+is data and not code. Its licence (MIT) is in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) and in the package's
+`copyright` file.
+
 ## Software Bill of Materials (SBOM)
 
 Generate a CycloneDX 1.5 SBOM straight from the committed lockfile — no network,
@@ -58,6 +64,11 @@ builds the release binaries under `--remap-path-prefix`. To prove it,
 identical SHA-256 (falling back to `diffoscope` to show any difference if it ever
 fails). This is the property that lets a third party rebuild the shipped `.deb`
 from source and confirm, byte for byte, that it matches.
+
+For the package on the website there is a script that does it:
+`build/linux/release-deb.sh --check`. It builds in a pinned container image
+without a network, from the crates that `Cargo.lock` names, and compares. CI runs
+it on every change.
 
 ## Verifying an install
 

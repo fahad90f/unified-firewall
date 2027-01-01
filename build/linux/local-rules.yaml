@@ -1,0 +1,119 @@
+# Rules and settings of this one server.
+#
+# They are added to every policy that `firewall apply` loads here. An upgrade
+# never changes this file, so what only this server needs belongs here and not
+# in the files under policies/, which come with the program.
+#
+#   see what would change:   sudo firewall check web_server_behind_proxy
+#   load it, on trial:       sudo firewall apply web_server_behind_proxy
+#
+# A rule here is written like a rule in a policy. The one with the lower
+# `priority` decides first; those in web_server_behind_proxy start at 10 and end
+# at 220. A group here (`port_groups:`, `address_groups:`) takes the place of the
+# policy's group of the same name.
+#
+# Every example is switched off. To use one, remove the `# ` in front of its
+# lines and change what has to be changed. Keep the indentation.
+
+version: 1
+
+# --- SSH on another port than 22 ----------------------------------------------
+#
+# port_groups:
+#   ssh: [2222]
+
+# For rules, remove the `# ` in front of `rules:` as well. It is needed once.
+#
+# rules:
+
+# --- Deploys that fetch the code with git over SSH ----------------------------
+#
+# Without this rule, `git pull` from git@github.com stops working under
+# web_server_behind_proxy: that policy lets out the web, DNS and time, nothing
+# else. To find out whether this server needs it:
+#
+#   sudo firewall check web_server_behind_proxy --git-in /srv --git-in /home
+#
+# It lets out port 22 to any address. GitHub's own addresses are not listed
+# here because they change: https://api.github.com/meta has them under `git`.
+#
+# BEGIN git -------------------------------------------------------------------
+#   - id: allow-git-over-ssh
+#     description: "Deploys fetch the code from here"
+#     priority: 230
+#     layer: packet
+#     direction: outbound
+#     action: allow
+#     protocol: tcp
+#     destination:
+#       ports: [22]
+#     user: [root]        # who runs the deploy; without this line, every program
+# END git ---------------------------------------------------------------------
+
+# --- Ping from this server ----------------------------------------------------
+#
+# web_server_behind_proxy answers pings and sends none. A ping can carry data out,
+# and every program may send one. With these rules only root can:
+#
+# BEGIN ping ------------------------------------------------------------------
+#   - id: allow-ping-out
+#     priority: 240
+#     layer: packet
+#     direction: outbound
+#     action: allow
+#     protocol: icmp
+#     icmp_types: [echo-request]
+#     user: [root]
+#
+#   - id: allow-ping-out-ipv6
+#     priority: 241
+#     layer: packet
+#     direction: outbound
+#     action: allow
+#     protocol: icmpv6
+#     icmp_types: [echo-request]
+#     user: [root]
+# END ping --------------------------------------------------------------------
+
+# --- What each program may reach ----------------------------------------------
+#
+# web_server_behind_proxy lets every program on this server connect to any address
+# on port 443. A hacked application could send the database out that way. If each
+# application runs as a user of its own, these rules give each what it needs.
+#
+# To find out what that is, let the server tell you. It notes who connects where,
+# blocks nothing, and then prints rules like the ones below:
+#
+#   sudo firewall learn start          (a few days later:)
+#   sudo firewall learn propose
+#
+# `user:` works for outgoing connections only. Programs on this server still reach
+# each other (that is decided at priority 11), and answers to a connection that
+# somebody else opened always go out. A program that runs as root can remove any
+# rule, so nothing here holds it back.
+#
+# BEGIN users -----------------------------------------------------------------
+#   - id: database-talks-to-nobody
+#     priority: 100
+#     layer: packet
+#     direction: outbound
+#     action: deny
+#     user: [postgres]
+#
+#   - id: site-https
+#     priority: 100
+#     layer: packet
+#     direction: outbound
+#     action: allow
+#     protocol: tcp
+#     destination:
+#       ports: [443]
+#     user: [mysite]
+#
+#   - id: site-nothing-else
+#     priority: 110
+#     layer: packet
+#     direction: outbound
+#     action: deny
+#     user: [mysite]
+# END users -------------------------------------------------------------------

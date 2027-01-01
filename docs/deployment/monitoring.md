@@ -83,6 +83,54 @@ JSON over the local control socket — no HTTP, no token, just Unix-socket
 permissions. The dashboard, `/metrics`, and `ufwctl` all read one source, so
 they cannot disagree.
 
+## Alerts to your phone
+
+The console only helps somebody who is looking at it. `firewall alerts` looks every
+minute and sends a message to a webhook when there is something to say. It is off
+until you turn it on:
+
+```sh
+sudo firewall alerts set-webhook                    # asks for the address
+sudo firewall alerts test                           # one message, to see it arrive
+sudo systemctl enable --now ufw-alerts.timer
+```
+
+A Discord webhook (channel settings → Integrations) gets Discord's format. Any other
+`https://` address gets `{"text": "…"}`.
+
+It tells you when
+
+- the loaded rules are no longer the ones you applied, and which rules are missing
+  or new. What `firewall` itself does is not reported, except that a policy was
+  taken back;
+- a service does not run, keeps crashing, or has been started again by systemd. The
+  firewall's own that are turned on are included; name your web server, your
+  database, your sites and your bot in `services`;
+- somebody logs in over SSH from an address that nobody has logged in from in 90
+  days (for IPv6, a /64). The first message lists the addresses it takes for known;
+- within ten minutes the WAF has recognised 20 attacks, or the firewall has dropped
+  5000 packets.
+
+Each trouble is reported once, and once more when it is over. At most 10 messages an
+hour are sent; what comes after that is collected into one message later. A message
+that cannot be delivered is kept and sent later. Everything is in
+`/etc/unified-firewall/alerts.conf`.
+
+With `restore_rules = yes` it also loads the applied rules again when something else
+has removed or changed them, at the next look. It does not do that while a policy is
+on trial.
+
+The address of the webhook is in `/etc/unified-firewall/alerts-webhook`, which only
+root can read, and is never printed or logged; if the file can be read by others,
+nothing is sent. A message has rules, IP addresses, names of services and users, and
+numbers. It never has the contents of a request, a password or a cookie, because the
+check never reads any.
+
+What it cannot do: somebody who is root on the server can turn it off, and a server
+that is down sends nothing. For that, something outside has to ask the server.
+`cli/tests/alerts_netns.rs` tests what is said above, `tests/container` with the real
+systemd, journal and sshd.
+
 ## Self-check alerts, the audit log, and fail-safe
 
 Three things the daemon now surfaces without you having to go looking:
