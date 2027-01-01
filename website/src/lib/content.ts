@@ -174,8 +174,8 @@ export const LINUX_DEB = {
   version: "0.2.0",
   arch: "amd64",
   file: "unified-firewall_0.2.0_amd64.deb",
-  size: "2.2 MB",
-  sha256: "42b43b5c6364e8fae1daf6b3d994b2ff2a8fef57186d8d5b685fba0ae94203fe",
+  size: "2.4 MB",
+  sha256: "c5a08561de63850fc5133a1b236cf5514476fdc05cf9604059126657f94a1713",
 };
 
 export const LINUX_DOWNLOAD_URL =
