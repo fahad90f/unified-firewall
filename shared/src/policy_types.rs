@@ -2026,6 +2026,9 @@ pub struct CompiledPolicy {
     pub name: String,
     /// Applied when no rule reaches a terminal action.
     pub default_action: Decision,
+    /// `defaults.log`, for what the default action decides. Like a rule's
+    /// `rate_limit` it reaches the nftables artifact, not the module wire.
+    pub log_default: bool,
     pub rules: Vec<CompiledRule>,
     pub network_profile: NetworkProfile,
     /// SHA-256 over the canonical encoding of everything above. Both sides of
@@ -2040,6 +2043,7 @@ impl CompiledPolicy {
             revision: 0,
             name: name.into(),
             default_action,
+            log_default: false,
             rules: Vec::new(),
             network_profile: NetworkProfile::default(),
             ruleset_hash: [0u8; 32],
@@ -2116,6 +2120,7 @@ impl CompiledPolicy {
             revision,
             name,
             default_action,
+            log_default: false,
             rules,
             network_profile,
             ruleset_hash,

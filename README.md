@@ -146,6 +146,10 @@ opens 80 and 443 to Cloudflare's address ranges only, rate limits SSH per source
 address, and allows outbound DNS, NTP, HTTP and HTTPS. It needs no kernel module.
 Read the comments at the top of the file first: they say what it will block.
 
+What no rule names is dropped, counted and logged as `blocked-by-default`, so a
+scan of ports that nothing here mentions reaches the port-scan detector
+(`cli/tests/log_volume_netns.rs`).
+
 Before you load it, ask what it would stop on your server:
 
 ```sh

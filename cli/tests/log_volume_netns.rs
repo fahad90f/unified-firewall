@@ -175,3 +175,99 @@ print(kinds('100.70.$N.1'), kinds('100.70.$N.2'), b, len(st['events']))"
     s.is("brute", "True");
     s.is("beacon", "True");
 }
+
+const SERVER: &str = "$POLICIES/server/web_server_behind_proxy.yaml";
+
+/// `syn <source> <destination> <times> <port…>`: one connection attempt each.
+const SYN: &str = r#"
+cat > /run/syn.py <<'P'
+import socket,sys
+src,dst,times=sys.argv[1],sys.argv[2],int(sys.argv[3])
+for p in [int(x) for x in sys.argv[4:]]*times:
+    s=socket.socket(); s.setblocking(False); s.setsockopt(1,2,1); s.bind((src,0))
+    try: s.connect((dst,p))
+    except OSError: pass
+    s.close()
+P
+"#;
+
+/// What no rule names is dropped last, and used to be dropped without a trace:
+/// 6,000 connections to a closed port wrote 0 lines and had no counter.
+#[test]
+fn what_no_rule_names_is_counted_in_full_and_logged_in_part() {
+    let _turn = KERNEL_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = lab(&format!(
+        r#"{MEASURE}{SYN}
+$NFT apply {SERVER} >/dev/null; count_logs
+nft 'table inet truth {{ chain i {{ type filter hook input priority -5; tcp dport 4444 counter; }}; chain o {{ type filter hook output priority -5; tcp dport 4445 counter; }}; }}'
+inet python3 /run/syn.py $VISITOR $S 6000 4444; IN=$(lines deny)
+python3 /run/syn.py $S 9.9.9.9 500 4445; OUT=$(( $(lines deny) - IN ))
+truth() {{ nft list chain inet truth $1 | sed -n 's/.*packets \([0-9]*\).*/\1/p'; }}
+echo "sent=$(( $(truth i) >= 6000 )) $(( $(truth o) >= 500 ))"
+echo "counted=$([ "$(hits blocked-by-default)" = $(( $(truth i) + $(truth o) )) ] && echo yes || echo "$(hits blocked-by-default) of $(truth i)+$(truth o)")"
+echo "logged=$([ $IN -ge 100 ] && [ $IN -le 150 ] && echo yes || echo $IN) $([ $OUT -ge 100 ] && [ $OUT -le 150 ] && echo yes || echo $OUT)"
+# A policy that says `log: false` is counted all the same.
+sed 's/^  log: true/  log: false/' {SERVER} > /run/quiet.yaml
+$NFT apply /run/quiet.yaml >/dev/null; count_logs
+inet python3 /run/syn.py $VISITOR $S 50 4444
+echo "quiet=$(lines deny) $(( $(hits blocked-by-default) >= 50 ))"
+# A policy that lets through what it does not name has no such rule.
+$NFT render $POLICIES/base/monitor_baseline.yaml | grep -c blocked-by-default | sed 's/^/open=/'
+"#
+    )) else {
+        return;
+    };
+    s.is("sent", "1 1");
+    s.is("counted", "yes");
+    s.is("logged", "yes yes");
+    s.is("quiet", "0 1");
+    s.is("open", "0");
+}
+
+/// The detector that reads the log finds a scan of ports that no rule names, and
+/// does not take a service that answers late for a scanner.
+#[test]
+fn a_port_scan_of_a_closed_server_is_detected() {
+    if !lab::kernel_log_is_readable() {
+        return;
+    }
+    let _turn = KERNEL_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = lab(&format!(
+        r#"{SYN}
+N=$(( $(date +%s) / 5 % 254 + 1 ))
+for a in 1 2 3; do ip -n internet addr add 100.71.$N.$a/32 dev net0; done
+$NFT apply {SERVER} >/dev/null
+inet python3 /run/syn.py 100.71.$N.1 $S 1 $(seq 8000 8040)
+# Answers to connections that this host has forgotten: TCP from port 443, and a
+# name server that took too long.
+inet python3 - 100.71.$N.2 100.71.$N.3 $S <<'P'
+import socket,struct,sys
+def sum16(b):
+    b+=b'\0'*(len(b)%2); n=sum(struct.unpack('!%dH'%(len(b)//2),b)); n=(n>>16)+(n&0xffff); return ~(n+(n>>16))&0xffff
+tcp,dns,dst=sys.argv[1:]
+raw=socket.socket(socket.AF_INET,socket.SOCK_RAW,socket.IPPROTO_TCP); raw.bind((tcp,0))
+for port in range(40000,40040):
+    h=struct.pack('!HHIIBBHHH',443,port,1,1,5<<4,0x11,1024,0,0)
+    ph=socket.inet_aton(tcp)+socket.inet_aton(dst)+struct.pack('!BBH',0,6,len(h))
+    raw.sendto(h[:16]+struct.pack('!H',sum16(ph+h))+h[18:],(dst,0))
+u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); u.bind((dns,53))
+for port in range(40000,40040): u.sendto(b'x',(dst,port))
+P
+$NFT dashboard 8787 >/dev/null 2>&1 & sleep 1
+python3 -c "
+import urllib.request,json
+st=json.load(urllib.request.urlopen('http://127.0.0.1:8787/api/state'))
+kinds=lambda ip: sorted(a['kind'] for a in st['attacks'] if a['src']==ip)
+print('scan='+str(kinds('100.71.$N.1')))
+print('late=%s %s'%(kinds('100.71.$N.2'),kinds('100.71.$N.3')))
+r=[r for c in st['chains'] for r in c['rules'] if r['name']=='blocked-by-default'] if 'chains' in st else []
+print(list(st)[:12], r[:1])"
+echo "counted=$(nft list chain inet ufw input | grep 'comment \"blocked-by-default\"' | sed -n 's/.*packets \([0-9]*\) .*/\1/p' | awk '{{n+=$1}} END{{print n}}')"
+"#
+    )) else {
+        return;
+    };
+    s.is("scan", "['port-scan']");
+    s.is("late", "[] []");
+    s.is("counted", "121");
+}

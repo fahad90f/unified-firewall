@@ -45,7 +45,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-use ufw_policy_lang::compiler::linux::{nft_losses, nft_ruleset, LossEffect, NftLoss, NftMode};
+use ufw_policy_lang::compiler::linux::{
+    nft_losses, nft_ruleset, LossEffect, NftLoss, NftMode, DEFAULT_RULE,
+};
 use ufw_policy_lang::error::codes;
 use ufw_policy_lang::{compile_file, CompileOptions, LocalRules};
 use ufw_shared::policy_types::{CompiledPolicy, Decision};
@@ -944,6 +946,10 @@ fn compile_with(
         let (doc, _) = ufw_policy_lang::parser::parse(&tokens);
         own = doc.rules.len() + doc.port_groups.len() + doc.address_groups.len();
     }
+    descriptions.push((
+        DEFAULT_RULE.into(),
+        "No rule names this, and the policy blocks what it does not name.".into(),
+    ));
     let opts = CompileOptions {
         local,
         platforms: vec![Platform::Linux],

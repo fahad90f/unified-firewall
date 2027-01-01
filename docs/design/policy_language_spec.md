@@ -159,6 +159,12 @@ by `ufw-nft status` and the console are exact.
   all alerts together the same. That is at most about 40 MB a day for each of the
   two, per copy of the log your system keeps.
 * An `allow` rule writes nothing, whatever `log` says.
+* With `defaults: action: deny`, what no rule names is dropped by a last rule
+  called `blocked-by-default`, in both directions. It counts every packet. With
+  `defaults: log: true`, which is the default, it logs as a denial does, out of
+  the same budgets. TCP packets that are answers (ACK or RST) are counted and not
+  logged: late ones from a busy upstream look like a port scan. A scan that is
+  made of such packets is therefore not seen in the log.
 
 ### Endpoints
 

@@ -632,6 +632,9 @@ fn emit_nftables(policy: &CompiledPolicy, ordered: &[CompiledRule], mode: NftMod
                 provisional.push(r.layer);
             }
         }
+        if policy.default_action == Decision::Deny {
+            s.push_str(&blocked_by_default(policy, dir));
+        }
         s.push_str("    }\n");
 
         // Packet-only: `allow-inspect` permits a flow unless a *later stage*
@@ -669,6 +672,36 @@ fn emit_nftables(policy: &CompiledPolicy, ordered: &[CompiledRule], mode: NftMod
 /// The name carried by the line that admits replies and later packets of flows
 /// the policy already allowed. Shown in the console and in `status`.
 pub const REPLIES_RULE: &str = "replies-to-allowed-flows";
+
+/// The name carried by the lines at the end of a default-deny chain.
+pub const DEFAULT_RULE: &str = "blocked-by-default";
+
+/// What happens to a packet that no rule of a default-deny policy names.
+///
+/// The chain's own `policy drop` does the same, and stays. But it neither counts
+/// nor logs, so that whoever scans a server, or what a program here is not
+/// allowed to reach, was seen by nobody.
+///
+/// Packets that are an answer (ACK or RST) are counted and not logged. They
+/// belong to a connection that this host has forgotten, or never had. An upstream
+/// that is slow to hang up sends them to one port after the other, and in the log
+/// that is what a port scan looks like.
+fn blocked_by_default(policy: &CompiledPolicy, dir: Direction) -> String {
+    let drop = format!("drop comment \"{DEFAULT_RULE}\"\n");
+    let mut s = String::from("        # everything that no rule above names\n");
+    if policy.log_default {
+        let _ = write!(s, "        tcp flags & (ack | rst) != 0x0 {drop}");
+        for fam in [Fam::V4, Fam::V6] {
+            let _ = writeln!(
+                s,
+                "        {}",
+                log_line("deny", DEFAULT_RULE, dir, fam, &[])
+            );
+        }
+    }
+    let _ = write!(s, "        {drop}");
+    s
+}
 
 /// Whether the emitted ruleset admits replies through connection tracking.
 ///
@@ -1175,8 +1208,8 @@ fn nft_rule(
         // kernel log is for what somebody should look at, and `log: true` is
         // the default in most policies.
         match action {
-            Action::Alert => taps.push(log_line("alert", r, chain_dir, fam, &parts)),
-            Action::Deny if r.log => taps.push(log_line("deny", r, chain_dir, fam, &parts)),
+            Action::Alert => taps.push(log_line("alert", &r.name, chain_dir, fam, &parts)),
+            Action::Deny if r.log => taps.push(log_line("deny", &r.name, chain_dir, fam, &parts)),
             _ => {}
         }
         let verdict = match action {
@@ -1278,7 +1311,7 @@ fn over_limit_chain(r: &CompiledRule) -> String {
         let _ = writeln!(
             s,
             "        {}",
-            log_line("deny", r, Direction::Inbound, fam, &[])
+            log_line("deny", &r.name, Direction::Inbound, fam, &[])
         );
     }
     let _ = writeln!(
@@ -1299,7 +1332,7 @@ fn over_limit_chain(r: &CompiledRule) -> String {
 /// so it logs the start of a connection and not its packets.
 fn log_line(
     kind: &str,
-    r: &CompiledRule,
+    rule_name: &str,
     chain_dir: Direction,
     fam: Fam,
     matchers: &[String],
@@ -1317,7 +1350,7 @@ fn log_line(
         "{} {new}update @log_{kind}_{set} {{ {key} limit rate 1/second burst 100 packets }} \
          limit name \"log_{kind}\" {}",
         matchers.join(" "),
-        log_statement(kind, &r.name)
+        log_statement(kind, rule_name)
     )
     .trim()
     .to_string()

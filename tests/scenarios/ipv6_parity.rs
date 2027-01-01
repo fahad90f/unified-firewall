@@ -153,15 +153,17 @@ rules:
       ports: [443]
 ";
     let nft = emit_linux_nft(MIXED);
-    let v4 = nft
-        .lines()
+    // The lines of this rule. The ones that log what no rule names keep a budget
+    // per address, and so name both families without matching either group.
+    let rule = || nft.lines().filter(|l| l.contains("\"allow-both\""));
+    let v4 = rule()
         .filter(|l| l.contains("ip daddr") && !l.contains("ip6 daddr"))
         .count();
-    let v6 = nft.lines().filter(|l| l.contains("ip6 daddr")).count();
+    let v6 = rule().filter(|l| l.contains("ip6 daddr")).count();
     assert!(v4 >= 1, "the mixed group must emit a v4 line:\n{nft}");
     assert!(v6 >= 1, "the mixed group must emit a v6 line:\n{nft}");
     // The v4 line carries the v4 member and not the v6 one, and vice versa.
-    for line in nft.lines() {
+    for line in rule() {
         if line.contains("ip daddr") && !line.contains("ip6 daddr") {
             assert!(line.contains("10.0.0.0/8") && !line.contains("2001:db8::/32"));
         }

@@ -107,6 +107,7 @@ impl Analyzer {
 
         let defaults = self.lower_defaults(doc);
         let mut policy = CompiledPolicy::new(name.clone(), defaults.decision);
+        policy.log_default = defaults.log;
         policy.network_profile = self.lower_network_profile(doc);
 
         for rule in &doc.rules {

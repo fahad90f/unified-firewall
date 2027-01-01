@@ -42,7 +42,7 @@ pub fn classify(events: &[Event]) -> Vec<Attack> {
     // --- Inbound denials, grouped by source ------------------------------
     let mut inbound: BTreeMap<&str, Vec<&Event>> = BTreeMap::new();
     for e in events {
-        if e.action == "deny" && e.dir == "in" && !e.src.is_empty() {
+        if e.action == "deny" && e.dir == "in" && !e.src.is_empty() && !late_answer(e) {
             inbound.entry(e.src.as_str()).or_default().push(e);
         }
     }
@@ -243,6 +243,13 @@ pub fn classify(events: &[Event]) -> Vec<Attack> {
             .then(b.count.cmp(&a.count))
     });
     out
+}
+
+/// A UDP service answering a question that this host has stopped waiting for. Its
+/// answers go to one high port after the other, like a scan. TCP's are left out
+/// of the log by the ruleset itself.
+fn late_answer(e: &Event) -> bool {
+    e.proto == "UDP" && e.spt.is_some_and(|p| p < 1024) && e.dpt.is_some_and(|p| p >= 32_768)
 }
 
 type Pattern = (
