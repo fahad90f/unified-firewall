@@ -34,6 +34,7 @@
 //! this tool added and touches no other firewall rules on the host.
 
 mod alerts;
+mod audit;
 mod cloudflare;
 mod dashboard;
 mod drift;
@@ -86,6 +87,11 @@ fn main() -> ExitCode {
         Some("dashboard") => cmd_dashboard(rest),
         Some("knock") => cmd_knock(rest),
         Some("learn") => learn::cmd_learn(rest),
+        Some("audit") => match audit::cmd_audit(rest) {
+            Ok(true) => Ok(()),
+            Ok(false) => return ExitCode::from(2),
+            Err(e) => Err(e),
+        },
         Some("alerts") => alerts::cmd_alerts(rest),
         Some("cloudflare") => cloudflare::cmd_cloudflare(rest),
         Some("license") => license::cmd_license(rest),
@@ -145,6 +151,10 @@ USAGE:
     ufw-nft cloudflare update             Get the current list, check it, and put it into force in the
                                           loaded rules, the WAF and the never-block list. Any doubt
                                           keeps the last good one ({timer} runs this).
+    ufw-nft audit [--backups <folder>]    Look for what a firewall cannot fix: SSH logins, programs
+                                          and Docker ports open to everyone, missing security
+                                          updates, old backups. Changes nothing. Ends with 2 if
+                                          there is something to do
     ufw-nft alerts status|test            Show what is reported and where to; send a test message
     ufw-nft alerts set-webhook            Ask for the address to send alerts to (kept for root only)
     ufw-nft alerts check                  Look once: changed rules, stopped services, SSH logins from

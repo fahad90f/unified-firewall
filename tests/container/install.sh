@@ -30,7 +30,7 @@ OUT_DIR="$work" UFW_DEB_SKIP_BUILD=1 sh "$repo/build/linux/build-deb.sh" >"$work
 mv "$work"/*.deb "$work/unified-firewall.deb"
 
 docker run -d --name "$name" --network none --cgroupns=private \
-    --cap-add SYS_ADMIN --cap-add NET_ADMIN \
+    --cap-add SYS_ADMIN --cap-add NET_ADMIN --cap-add SYS_PTRACE \
     --security-opt apparmor=unconfined --security-opt seccomp=unconfined \
     --tmpfs /run --tmpfs /run/lock "$image" >/dev/null
 booted() {
@@ -65,6 +65,7 @@ reboot
 step after_update
 reboot
 step alerts
+step audit
 step reinstall
 step uninstall
 step deb

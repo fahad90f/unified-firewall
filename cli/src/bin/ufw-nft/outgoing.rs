@@ -110,6 +110,8 @@ fn started_here(table: &str, proto: &str) -> Vec<Row> {
 pub struct Account {
     pub name: String,
     pub uid: u32,
+    pub gid: u32,
+    pub home: String,
     pub shell: String,
 }
 
@@ -143,6 +145,8 @@ pub fn accounts() -> BTreeMap<u32, Account> {
                 Account {
                     name: f[0].to_string(),
                     uid,
+                    gid: f.get(3)?.parse().ok()?,
+                    home: f.get(5).unwrap_or(&"/").to_string(),
                     shell: f.get(6).unwrap_or(&"").trim().to_string(),
                 },
             ))

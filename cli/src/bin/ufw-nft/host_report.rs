@@ -22,7 +22,7 @@ use crate::{compile_ruleset, loaded_ruleset, nft_run, state, CompiledRuleset, LO
 
 /// Ordinary public addresses, to stand for "somebody on the internet". The first
 /// that the rules do not single out is used. Nothing is ever sent to them.
-const STRANGERS_V4: [&str; 4] = [
+pub const STRANGERS_V4: [&str; 4] = [
     "45.33.32.156",
     "93.184.216.34",
     "185.199.108.153",
@@ -114,6 +114,57 @@ pub fn report(new: &CompiledRuleset, git: Option<&BTreeSet<GitRemote>>) -> Strin
     }
     out.push_str(&other_firewalls(ufw.as_ref()));
     out
+}
+
+/// Who on the internet gets through to something, as the rules are now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    Anyone,
+    Some,
+    Nobody,
+}
+
+/// A program that listens on more than 127.0.0.1.
+pub struct Offered {
+    /// "5432/tcp"
+    pub name: String,
+    pub port: u16,
+    pub udp: bool,
+    pub programs: BTreeSet<String>,
+    pub pids: BTreeSet<u32>,
+    pub addrs: BTreeSet<IpAddr>,
+    /// `None` if the loaded rules cannot be told.
+    pub now: Option<Reach>,
+}
+
+pub fn offered() -> Vec<Offered> {
+    let ufw = Ufw::read();
+    let loaded = loaded_now();
+    let rules = match &loaded {
+        Loaded::Nothing => Some(Rules {
+            own: None,
+            ufw: ufw.as_ref(),
+        }),
+        Loaded::This(c) => Some(Rules::of(&c.policy, mode_of(c.packet_only), ufw.as_ref())),
+        Loaded::Unknown => None,
+    };
+    let outside = Outside::new(rules.iter(), ufw.as_ref());
+    let services = listening().into_iter();
+    services
+        .map(|s| Offered {
+            now: rules.as_ref().map(|r| match r.who(&s, &outside) {
+                Who::Anyone(_) => Reach::Anyone,
+                Who::Only(..) => Reach::Some,
+                Who::Nobody { .. } => Reach::Nobody,
+            }),
+            name: s.name(),
+            port: s.port,
+            udp: s.proto == Protocol::Udp,
+            programs: s.programs,
+            pids: s.pids,
+            addrs: s.addrs,
+        })
+        .collect()
 }
 
 /// What leaves this host now, or would at the next deploy, and could no longer.
@@ -524,6 +575,7 @@ struct Service {
     proto: Protocol,
     port: u16,
     programs: BTreeSet<String>,
+    pids: BTreeSet<u32>,
     /// The addresses it listens on; `0.0.0.0` and `::` for all of them.
     addrs: BTreeSet<IpAddr>,
 }
@@ -578,9 +630,11 @@ fn listening() -> Vec<Service> {
             proto,
             port: l.port,
             programs: BTreeSet::new(),
+            pids: BTreeSet::new(),
             addrs: BTreeSet::new(),
         });
         s.programs.insert(l.process.unwrap_or_else(|| "?".into()));
+        s.pids.extend(l.pid);
         s.addrs.insert(addr);
     }
     found.into_values().collect()

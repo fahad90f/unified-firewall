@@ -337,6 +337,7 @@ anywhere, no other port):
     never changes that file.
     Cloudflare's address ranges change now and then. To have them fetched and
     checked every day:  sudo systemctl enable --now ufw-cloudflare.timer
+    What a firewall cannot fix on this server: sudo firewall audit
     To be told when rules are changed, a service stops, somebody logs in from a
     new address or attacks pile up: sudo firewall alerts set-webhook
     For anything else start from a file in /etc/unified-firewall/policies.

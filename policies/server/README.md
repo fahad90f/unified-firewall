@@ -116,6 +116,29 @@ it ran.
 If you edited one of the files here, an upgrade leaves it as it is and puts the new
 version next to it as `<name>.new`.
 
+### What no policy can fix
+
+`sudo firewall audit --backups /srv/backups` looks for it and changes nothing. For
+each thing it finds it prints one sentence and the command that puts it right:
+
+- SSH takes a password, or lets root in;
+- a program other than SSH and the web server listens on a public address;
+- Docker has published a port, which goes past this firewall and past ufw;
+- security updates are waiting, or an installed one waits for a restart;
+- the newest file in a folder that you name with `--backups` is two days old or more,
+  or there is none.
+
+It does not give you a command that would lock you out: as long as nobody who can
+become root has an SSH key, it tells you how to get one there first. It ends with 2
+if there is something to do, so a timer can use it. What it cannot look at is listed as
+"not checked". For a program it does not know, it can only show how that is started:
+where the address is set differs from one to the next.
+
+These are six questions, not a security review. That it finds nothing does not mean
+that the server is secure. `cli/tests/audit_netns.rs` runs the SSH commands as they
+are printed and looks again; `tests/container` does so with the real sshd, systemd
+and apt.
+
 ### Being told
 
 `sudo firewall alerts set-webhook` and `sudo systemctl enable --now ufw-alerts.timer`:

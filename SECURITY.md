@@ -152,6 +152,8 @@ been received yet — this section is where reporters will be listed as they are
   auto-response engine or the honeypot. `cli/tests/console_access_netns.rs`
   tests each of these. Do not expose the console; if you must, front it with the mTLS +
   RBAC build (`--features tls`) and an SSH tunnel — never a bare port.
+- `firewall audit` finds a few things that often go wrong beside a firewall. It is not
+  a review of the server, and nothing found does not mean secure.
 - Whoever has the address of a webhook can write to that channel. `firewall alerts`
   keeps it in `/etc/unified-firewall/alerts-webhook`, readable by root only, hands it
   to `curl` over its standard input and never prints it, not in an error either

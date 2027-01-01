@@ -1,6 +1,7 @@
 #!/bin/sh
 # One step of install.sh (next to this file), run inside the container.
 set -u
+umask 022 # as in a login; `docker exec` can have 0
 cd /src || exit 1
 REPORT=/src/report
 BAD=0
@@ -244,6 +245,62 @@ P
     for f in $(ls -A /root | grep -vxF -f /src/root_before); do rm -r "/root/$f"; done
     cp /src/build/linux/alerts.conf /etc/unified-firewall/alerts.conf
     rm /etc/unified-firewall/alerts-webhook
+}
+
+# `firewall audit` with the real sshd, systemd and apt; the updates come from a
+# folder that says it is Ubuntu's.
+step_audit() {
+    ls -A /root > /src/root_before; cp /etc/passwd /etc/group /etc/shadow /etc/gshadow /src/
+    useradd -m -s /bin/bash -G sudo deploy; echo 'deploy:guess-me' | chpasswd
+    useradd -r site
+    printf '[Service]\nUser=site\nExecStart=/src/netprobe serve tcp 0.0.0.0 3000\n' > /etc/systemd/system/my-site.service
+    systemctl daemon-reload; systemctl start my-site
+    echo 'PermitRootLogin yes' > /etc/ssh/sshd_config.d/60-mine.conf; systemctl restart ssh
+    mkdir -p /src/repo /src/p/DEBIAN; ( cd /src
+      for v in 1 2; do printf 'Package: demo-lib\nVersion: %s\nArchitecture: all\nMaintainer: t\nDescription: t\n' $v > p/DEBIAN/control
+        dpkg-deb -b p repo/demo_$v.deb; done; dpkg -i repo/demo_1.deb
+      cd repo; { cat ../p/DEBIAN/control; echo "Filename: ./demo_2.deb"; echo "Size: $(stat -c %s demo_2.deb)"
+        echo "SHA256: $(sha256sum demo_2.deb | cut -d' ' -f1)"; } > Packages
+      { printf 'Origin: Ubuntu\nLabel: Ubuntu\nSuite: noble-security\nVersion: 24.04\nCodename: noble\nDate: %s\nSHA256:\n' "$(date -Ru)"
+        echo " $(sha256sum Packages | cut -d' ' -f1) $(stat -c %s Packages) Packages"; } > Release ) >/dev/null 2>&1
+    mkdir /src/apt; mv /etc/apt/sources.list.d/* /src/apt/
+    audit() { firewall audit "$@" >"$REPORT" 2>&1; }
+    fix() { grep -F -A9 -- "$1" "$REPORT" | grep -m1 '^ *\$ ' | sed 's/^ *\$ //; s/sudo //g'; }
+    audit; is "it ends with" "$?" 2
+    says "because the list of updates has never been fetched"
+    echo 'deb [trusted=yes] file:/src/repo ./' > /etc/apt/sources.list.d/test.list
+    sh -c "$(fix 'never been fetched')" >/dev/null 2>&1
+
+    touch /src/stamp; sleep 1
+    audit; is "it ends with" "$?" 2
+    is "files it has written" "$(find / -xdev \( -path /proc -o -path /sys -o -path /run -o -path /var/log \
+        -o -path /src/report -o -name ufw-daemon-status.json \) -prune -o -type f -newer /src/stamp -print)" ""
+    says 'SSH lets people log in with a password'
+    says '`netprobe` listens for connections from everywhere (port 3000/tcp), and only the firewall keeps strangers out.'
+    says 'sudo systemctl cat my-site'
+    says '1 security update is waiting: demo-lib.'
+    says 'Docker: it does not run here'
+    says 'ssh-copy-id deploy@THIS-SERVER'
+    check_not "no command yet that would lock out" grep -q 'PasswordAuthentication no\|PermitRootLogin no' "$REPORT"
+    install -d -m 700 -o deploy /home/deploy/.ssh; ssh-keygen -q -t ed25519 -N '' -f /src/dk
+    install -m 600 -o deploy /src/dk.pub /home/deploy/.ssh/authorized_keys
+    audit
+    sh -c "$(fix 'log in with a password')"; is "the command against passwords ends with" "$?" 0
+    sh -c "$(fix 'root can log in')"; is "the command against root ends with" "$?" 0
+    sh -c "$(fix 'security update is waiting' | sed 's/dist-upgrade/-y dist-upgrade/')" >/dev/null 2>&1
+    is "the command for updates ends with" "$?" 0
+    audit
+    check_not "none of the three is left" grep -q 'log in\|security update is' "$REPORT"
+    try() { ssh -n -i /src/dk -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "$@" 127.0.0.1 true 2>&1 | tail -1; }
+    is "a login with the key" "$(try -o LogLevel=ERROR -l deploy)" ""
+    case "$(try -l root)" in *'Permission denied (publickey)'*) ok "only a key is asked for" ;; *) bad "only a key is asked for: $(try -l root)" ;; esac
+
+    systemctl stop my-site; rm /etc/systemd/system/my-site.service /etc/ssh/sshd_config.d/60-mine.conf /etc/ssh/sshd_config.d/000-*
+    systemctl daemon-reload; systemctl restart ssh; dpkg -P demo-lib >/dev/null 2>&1
+    rm /etc/apt/sources.list.d/test.list; mv /src/apt/* /etc/apt/sources.list.d/
+    userdel -r deploy 2>/dev/null; userdel site
+    for f in passwd group shadow gshadow; do cat /src/$f > /etc/$f; done
+    for f in $(ls -A /root | grep -vxF -f /src/root_before); do rm -r "/root/$f"; done
 }
 
 step_reinstall() {

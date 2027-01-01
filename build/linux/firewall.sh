@@ -17,6 +17,9 @@
 #                                   outbound rules from it; blocks nothing
 #   firewall cloudflare status      the list of Cloudflare's addresses and who uses
 #                                   it; `update` fetches and checks the current one
+#   firewall audit                  what a firewall cannot fix: SSH logins, open
+#                                   programs, Docker, updates, `--backups DIR`.
+#                                   Changes nothing
 #   firewall alerts set-webhook     be told when rules change, a service stops,
 #                                   somebody logs in from a new address, or
 #                                   attacks pile up; `status`, `test`

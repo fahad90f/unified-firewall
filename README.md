@@ -232,6 +232,10 @@ faked green (see [`docs/design/advanced_detection_status.md`](docs/design/advanc
   from a new address, a wave of attacks. Limited in number, without the contents of
   any request. It can also load the applied rules again. See
   [`docs/deployment/monitoring.md`](docs/deployment/monitoring.md#alerts-to-your-phone).
+- **Host check.** `firewall audit` only reads, and reports what a firewall cannot fix:
+  SSH logins with a password or as root, programs and Docker ports open to everyone,
+  missing security updates, old backups. One sentence and one command for each. See
+  [`policies/server/README.md`](policies/server/README.md#what-no-policy-can-fix).
 - **IDS/IPS engine.** A Suricata-subset rule engine over the event stream, plus
   the in-kernel DPI signature set the daemon compiles and ships as a table.
 - **Beaconing detection.** Flags command-and-control callbacks by the regularity

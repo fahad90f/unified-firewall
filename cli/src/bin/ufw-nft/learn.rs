@@ -332,6 +332,8 @@ mod tests {
     fn account(name: &str, uid: u32, shell: &str) -> (u32, Account) {
         let a = Account {
             name: name.into(),
+            gid: 0,
+            home: "/".into(),
             uid,
             shell: shell.into(),
         };
