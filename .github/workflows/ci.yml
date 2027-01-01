@@ -208,6 +208,17 @@ jobs:
       - run: cargo build --release -p ufw-cli -p ufw-daemon
       - run: tests/container/install.sh
 
+  # The last version before 0.2.0 on a server whose owner has changed its settings and
+  # rules: after the upgrade they are the same, and an open SSH login is still open.
+  upgrade:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the earlier version is built from git
+      - run: cargo build --release -p ufw-cli -p ufw-daemon
+      - run: tests/container/install.sh upgrade
+
   # The package that the website offers is what this source makes, byte for byte.
   website-package:
     runs-on: ubuntu-latest

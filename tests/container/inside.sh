@@ -322,6 +322,126 @@ step_reinstall() {
     check "the token is the same" [ "$token" = "$(cat /etc/unified-firewall/console-token)" ]
 }
 
+# --- from an earlier version -------------------------------------------------------
+
+ETC=/etc/unified-firewall
+# What its owner has done with it: put the policy for such a server in force, with a
+# rule of their own, and changed every file with settings.
+owner_was_here() {
+    policy=$ETC/policies/server/web_server_behind_proxy.yaml
+    python3 - $policy <<'P'
+import sys
+p = sys.argv[1]; s = open(p).read()
+mine = """  - id: git-over-ssh
+    description: my own rule, in the file where there was no other place for it
+    priority: 7
+    layer: packet
+    direction: outbound
+    action: allow
+    protocol: tcp
+    destination:
+      addresses: [140.82.112.0/20]
+      ports: [22]
+  - id: my-monitoring
+    priority: 8
+    layer: packet
+    direction: inbound
+    action: allow
+    protocol: tcp
+    source:
+      addresses: [203.0.113.50]
+    destination:
+      ports: [5432]
+"""
+assert s.count("\nrules:\n") == 1
+open(p, "w").write(s.replace("\nrules:\n", "\nrules:\n" + mine))
+P
+    echo '203.0.113.50   # my monitoring' >> $ETC/never-block.conf
+    sed -i 's/^mode *=.*/mode = "block"/; s/^listen *=.*/listen = "127.0.0.1:9443"/' $ETC/waf.toml
+    echo '# mine' >> $ETC/daemon.toml
+    systemctl enable --now ufw-waf 2>/dev/null; systemctl restart ufw-waf ufw-daemon
+    SSH_CONNECTION="$VISITOR 50000 $SERVER 22" firewall apply web_server_behind_proxy >"$REPORT" 2>&1
+    is "apply" "$?" 0
+    firewall confirm >/dev/null 2>&1
+    ( cd $ETC; sha256sum never-block.conf waf.toml daemon.toml console-token policies/server/web_server_behind_proxy.yaml ) > /src/settings
+    nft -s -t list table inet ufw > /src/rules_before
+}
+# A login that is open while all this happens.
+hold_ssh() {
+    rm -f /src/held; ip netns exec internet timeout 120 python3 - "$VISITOR" "$SERVER" >/src/held 2>&1 <<'P' &
+import socket, sys, time, os
+s = socket.create_connection((sys.argv[2], 22), 5, (sys.argv[1], 0)); s.recv(100)
+open('/src/holding', 'w')
+while not os.path.exists('/src/upgraded'): time.sleep(0.2)
+# sshd answers our greeting with a list of its algorithms: this connection still works.
+s.sendall(b'SSH-2.0-test\r\n'); print('alive' if len(s.recv(1000)) > 100 else 'dead', flush=True)
+P
+    for _ in $(seq 50); do [ -e /src/holding ] && break; sleep 0.1; done
+}
+as_before() {
+    is "443 from the proxy" "$(reach $CLOUDFLARE 443)" yes
+    is "443 from a visitor" "$(reach $VISITOR 443)" no
+    is "5432 from a visitor" "$(reach $VISITOR 5432)" no
+    is "5432 from the monitoring, by the owner's rule" "$(reach 203.0.113.50 5432)" yes
+    is "ssh" "$(ssh_from $VISITOR)" SSH-
+    check "the rules are those of before" sh -c 'nft -s -t list table inet ufw | diff /src/rules_before - >&2'
+    check "the owner's settings" sh -c "cd $ETC && sha256sum -c /src/settings"
+    for s in firewall-policy ufw-daemon ufw-nft ufw-waf; do is "$s" "$(systemctl is-active $s)" active; done
+    is "failed units" "$(systemctl --failed --no-legend)" ""
+    check "the WAF listens where its owner wants" sh -c 'ss -tln | grep -q 127.0.0.1:9443'
+}
+step_before_upgrade_source() {
+    printf '#!/bin/sh\nexit 0\n' > /usr/bin/cargo; chmod +x /usr/bin/cargo   # built already
+    files > /src/files_before; units > /src/units_before
+    network; other_rules | cksum > /src/other_rules
+    ( cd /old && ./install.sh </dev/null ) >"$REPORT" 2>&1; is "the earlier install.sh ends with" "$?" 0
+    owner_was_here
+    as_before
+}
+step_before_upgrade_deb() {
+    dpkg -i /old/unified-firewall.deb >"$REPORT" 2>&1; is "dpkg -i of the earlier one ends with" "$?" 0
+    rm $ETC/license.conf   # its owner runs it without a key
+    owner_was_here
+    as_before
+}
+upgraded() {
+    touch /src/upgraded; for _ in $(seq 50); do [ -s /src/held ] && break; sleep 0.1; done
+    is "the login that was open all the time is" "$(cat /src/held)" alive
+    rm /src/upgraded /src/holding
+    is "version" "$(ufw-nft --version)" "ufw-nft $(sh /src/build/linux/version.sh)"
+    as_before
+    is "new and off" "$(systemctl is-enabled ufw-alerts.timer ufw-cloudflare.timer | xargs)" "disabled disabled"
+}
+step_upgrade_source() {
+    hold_ssh
+    install_it; is "install.sh ends with" "$?" 0
+    upgraded
+}
+step_upgrade_deb() {
+    hold_ssh
+    dpkg --force-confdef --force-confold -i unified-firewall.deb >"$REPORT" 2>&1; is "dpkg -i ends with" "$?" 0
+    check_not "the key is not asked for again" ls $ETC/license.conf
+    upgraded
+}
+step_after_upgrade() {
+    network
+    as_before
+    # And the next time the owner applies it, with what is new.
+    firewall apply web_server_behind_proxy --confirm-within 60 >"$REPORT" 2>&1; is "apply" "$?" 0
+    firewall confirm >>"$REPORT" 2>&1
+    is "443 from the proxy" "$(reach $CLOUDFLARE 443)" yes
+    is "443 from a visitor" "$(reach $VISITOR 443)" no
+    is "5432 from the monitoring" "$(reach 203.0.113.50 5432)" yes
+    is "ssh" "$(ssh_from $VISITOR)" SSH-
+}
+# The network stays for the next one.
+step_clean() {
+    if dpkg -s unified-firewall >/dev/null 2>&1; then dpkg --purge unified-firewall >"$REPORT" 2>&1
+    else ./install.sh --uninstall >"$REPORT" 2>&1; fi
+    rm -rf $ETC /var/lib/unified-firewall /var/log/unified-firewall
+    left_behind
+}
+
 left_behind() {
     is "rules left" "$(nft list tables | grep 'inet ufw')" ""
     is "other firewalls' rules" "$(other_rules | cksum)" "$(cat /src/other_rules)"
