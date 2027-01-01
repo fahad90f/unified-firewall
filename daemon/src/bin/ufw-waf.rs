@@ -57,6 +57,7 @@ fn write_status(path: &str, proxy: &Proxy, block: bool, signatures: usize) -> st
     w.u64_field("requests", c.requests.load(Ordering::Relaxed));
     w.u64_field("flagged", c.flagged.load(Ordering::Relaxed));
     w.u64_field("blocked", c.blocked.load(Ordering::Relaxed));
+    w.u64_field("uninspected", c.uninspected.load(Ordering::Relaxed));
     w.u64_field("refused", c.refused.load(Ordering::Relaxed));
     w.u64_field("last_visitor_at", c.last_visitor_at.load(Ordering::Relaxed));
     w.end_object();
@@ -190,7 +191,7 @@ OPTIONS (they win over the configuration file):
 
 ONLY IN THE FILE:
     trusted_proxies, exceptions, max_connections, header_timeout_seconds,
-    inspect_kilobytes, status_file
+    inspect_kilobytes, inspect_form_kilobytes, uninspected_forms, status_file
 ";
 
 const FLAGS: &[&str] = &[
@@ -216,6 +217,8 @@ const KEYS: &[&str] = &[
     "max_connections",
     "header_timeout_seconds",
     "inspect_kilobytes",
+    "inspect_form_kilobytes",
+    "uninspected_forms",
     "status_file",
 ];
 
@@ -300,6 +303,20 @@ fn from_settings(
         (None, None) => None,
         _ => return Err("the TLS certificate and its key must be given together".into()),
     };
+    let inspect = number("inspect_kilobytes", 64, 4..=1024)?;
+    let refuse_uninspected = match file
+        .string("uninspected_forms")
+        .map_err(|e| e.to_string())?
+        .as_deref()
+    {
+        None | Some("pass") => false,
+        Some("refuse") => true,
+        Some(other) => {
+            return Err(format!(
+                "unknown `uninspected_forms = \"{other}\"`: expected `pass` or `refuse`"
+            ))
+        }
+    };
     let list = |key: &str| file.string_array(key).map_err(|e| e.to_string());
     let trusted_proxies = list("trusted_proxies")?
         .iter()
@@ -329,7 +346,10 @@ fn from_settings(
                 .iter()
                 .map(|s| Exception::parse(s))
                 .collect::<Result<_, _>>()?,
-            inspect_bytes: number("inspect_kilobytes", 64, 4..=1024)? as usize * 1024,
+            inspect_bytes: inspect as usize * 1024,
+            inspect_form_bytes: number("inspect_form_kilobytes", inspect, 4..=8192)? as usize
+                * 1024,
+            refuse_uninspected,
             max_connections: number("max_connections", 1024, 1..=100_000)? as usize,
             header_timeout: Duration::from_secs(number("header_timeout_seconds", 10, 1..=300)?),
             tls: tls.is_some(),
@@ -366,6 +386,7 @@ mod tests {
             "exceptions = [\"admin\"]",
             "exceptions = [\"/a/../b\"]",
             "max_connections = 0",
+            "uninspected_forms = \"block\"",
         ] {
             assert!(read(bad).is_err(), "{bad}");
         }

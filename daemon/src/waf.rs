@@ -21,21 +21,30 @@
 //! * **Where a signature looks.** Browsers write every line break of a text field
 //!   as `%0D%0A`, so that sequence means header injection in an address and
 //!   nothing in a form. File uploads contain every short pattern by chance and
-//!   are not searched. See [`scope`] and [`body_texts`].
+//!   are not searched. See [`scope`] and [`Place::body`].
 //! * **A second look** at patterns that ordinary text can contain, such as the
 //!   words "union" and "select". See [`confirmed`].
 //!
+//! An attack does not have to be written in plain text. Every place is read the way
+//! the application will read it, with URL encoding and JSON escapes undone: see
+//! [`crate::waf_text`].
+//!
 //! What it is not: a full WAF. There is no OWASP Core Rule Set, no virtual
-//! patching or bot management, it does not look into compressed bodies, uploaded
-//! files, JSON escapes such as `\u0027`, or WebSocket messages. It is signature
-//! detection on decrypted traffic — the piece a host firewall can genuinely
-//! provide — meant to sit *beside* a dedicated edge WAF, not replace it.
+//! patching or bot management, and it does not look into uploaded files or
+//! WebSocket messages. It is signature detection on decrypted traffic — the piece
+//! a host firewall can genuinely provide — meant to sit *beside* a dedicated edge
+//! WAF, not replace it.
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
-use crate::automaton;
+use crate::automaton::{self, Automaton, MatchTable, Pattern};
 use crate::http1::{Framing, Request};
 use crate::signatures::{CompareOp, Condition, Field, Severity, Signature, SignatureSet};
+use crate::waf_text::{
+    begins_a_command, find as find_subslice, has_a_prototype_key, json_text, kind, looks_like_json,
+    names_a_prototype, pairs, readings, trim_ascii, Fields, Kind, BREAK,
+};
 use ufw_shared::policy_types::L7Protocol;
 
 /// Facts extracted from an HTTP request, mirroring the fields the decoder
@@ -133,13 +142,28 @@ pub struct WafEngine {
     /// Severity at or above which `inspect` returns a block. Signatures below
     /// it still match but are advisory (a caller can log them).
     block_at: Severity,
+    /// All patterns at once, so that the time does not grow with their number.
+    scanner: Arc<Automaton>,
 }
 
 impl WafEngine {
     pub fn new(set: Arc<SignatureSet>) -> Self {
+        let mut patterns: Vec<Pattern> = Vec::new();
+        for c in set.signatures.values().flat_map(|s| &s.conditions) {
+            if let Condition::Content {
+                pattern, nocase, ..
+            } = c
+            {
+                let p = searched(pattern, *nocase);
+                if !pattern.is_empty() && !patterns.contains(&p) {
+                    patterns.push(p);
+                }
+            }
+        }
         WafEngine {
             set,
             block_at: Severity::Medium,
+            scanner: Arc::new(Automaton::build(&patterns).unwrap_or_else(Automaton::empty)),
         }
     }
 
@@ -154,16 +178,19 @@ impl WafEngine {
     pub fn inspect(&self, request: &[u8]) -> Option<WafHit> {
         let head_end = find_subslice(request, b"\r\n\r\n").map_or(request.len(), |i| i + 4);
         let (head, body) = request.split_at(head_end);
+        let content_type = header(head, b"content-type:").unwrap_or(b"");
+        let fields = Fields::of(content_type, usize::MAX).map(|mut f| f.feed(body, true));
+        let body = fields.as_deref().unwrap_or(body);
         self.look(head, body, parse_facts(request), |_| false)
     }
 
-    /// The same for a request the proxy has parsed, of whose body only `start`
-    /// has arrived yet. Only matches at or above the block threshold count, and
-    /// none that `skip` names.
+    /// The same for a request the proxy has parsed, with as much of its body as was
+    /// unpacked. Only matches at or above the block threshold count, and none that
+    /// `skip` names.
     pub fn judge(
         &self,
         request: &Request,
-        start: &[u8],
+        body: &[u8],
         skip: impl Fn(&str) -> bool,
     ) -> Option<WafHit> {
         let mut raw = [request.method.as_bytes(), &request.target, b"HTTP/1.1"].join(&b' ');
@@ -175,12 +202,20 @@ impl WafEngine {
         }
         raw.extend_from_slice(b"\r\n\r\n");
         let head_end = raw.len();
-        raw.extend_from_slice(start);
+        raw.extend_from_slice(body);
         let mut facts = parse_facts(&raw);
         if let Framing::Length(n) = request.framing {
             facts.body_length = n;
         }
-        self.look(&raw[..head_end], start, facts, |s| {
+        self.look(&raw[..head_end], body, facts, |s| {
+            s.severity < self.block_at || skip(&s.name)
+        })
+    }
+
+    /// The same for fields of a form that arrive later ([`crate::waf_text::Fields`]).
+    pub fn judge_fields(&self, text: &[u8], skip: impl Fn(&str) -> bool) -> Option<WafHit> {
+        let body = Place::new("body", vec![text.to_vec()], &self.scanner);
+        self.best(&[body], &[], None, |s| {
             s.severity < self.block_at || skip(&s.name)
         })
     }
@@ -192,7 +227,40 @@ impl WafEngine {
         facts: HttpFacts,
         skip: impl Fn(&Signature) -> bool,
     ) -> Option<WafHit> {
-        let texts = Texts::of(head, body);
+        let first = head.split(|b| *b == b'\n').next().unwrap_or(head);
+        let first = trim_cr(first);
+        let from = first.iter().position(|b| *b == b' ').map_or(0, |i| i + 1);
+        let to = first
+            .iter()
+            .rposition(|b| *b == b' ')
+            .unwrap_or(first.len());
+        let content_type = header(head, b"content-type:").unwrap_or(b"");
+        let places = [
+            Place::address(&first[from..to.max(from)], &self.scanner),
+            Place::new("headers", readings(head.to_vec()), &self.scanner),
+            Place::body(content_type, body, &self.scanner),
+        ];
+        // A multipart body starts with a boundary, not with a file.
+        let file_start = match kind(content_type) {
+            Kind::Multipart => &[],
+            _ => &body[..body.len().min(START)],
+        };
+        self.best(&places, file_start, Some(&facts), skip)
+    }
+
+    fn best(
+        &self,
+        places: &[Place],
+        file_start: &[u8],
+        facts: Option<&HttpFacts>,
+        skip: impl Fn(&Signature) -> bool,
+    ) -> Option<WafHit> {
+        let look = Look {
+            places,
+            file_start,
+            facts,
+            patterns: self.scanner.patterns(),
+        };
         let mut best: Option<WafHit> = None;
         for sig in self.set.signatures.values() {
             if sig.protocol != L7Protocol::Http
@@ -201,7 +269,7 @@ impl WafEngine {
             {
                 continue;
             }
-            if let Some(place) = texts.match_signature(sig, &facts) {
+            if let Some(place) = look.match_signature(sig) {
                 best = Some(WafHit {
                     signature: sig.name.clone(),
                     severity: sig.severity,
@@ -244,64 +312,141 @@ fn scope(signature: &str) -> Scope {
     }
 }
 
-/// The places to look in, each as it was sent and as the application will read
-/// it. The second is left out where it would be the same.
-struct Texts {
-    address: Vec<Vec<u8>>,
-    head: Vec<Vec<u8>>,
-    body: Vec<Vec<u8>>,
-    /// The beginning of the body whatever it is, for file-format signatures.
-    body_start: Vec<u8>,
-    json: bool,
+/// One reading of a text, and which patterns are in it.
+struct Text {
+    bytes: Vec<u8>,
+    hits: MatchTable,
+    flat: OnceCell<Vec<u8>>,
 }
 
-impl Texts {
-    fn of(head: &[u8], body: &[u8]) -> Texts {
-        let first = head.split(|b| *b == b'\n').next().unwrap_or(head);
-        let first = trim_cr(first);
-        let from = first.iter().position(|b| *b == b' ').map_or(0, |i| i + 1);
-        let to = first
-            .iter()
-            .rposition(|b| *b == b' ')
-            .unwrap_or(first.len());
-        let address = &first[from..to.max(from)];
-        let kind = header(head, b"content-type:").unwrap_or(b"");
-        Texts {
-            address: both(address),
-            head: both(head),
-            body: body_texts(kind, body),
-            json: find_subslice(&kind.to_ascii_lowercase(), b"json").is_some(),
-            body_start: if kind.to_ascii_lowercase().starts_with(b"multipart/") {
-                Vec::new() // it starts with a boundary, not with a file
-            } else {
-                body[..body.len().min(START)].to_vec()
-            },
+impl Text {
+    /// See [`flatten`].
+    fn flat(&self) -> &[u8] {
+        self.flat.get_or_init(|| flatten(&self.bytes))
+    }
+}
+
+/// A part of the request, as it was sent and as the application will read it.
+struct Place {
+    name: &'static str,
+    texts: Vec<Text>,
+    /// A value that begins a shell command, or a name that means the prototype of
+    /// all objects. Both are recognised by where they stand.
+    command: bool,
+    prototype: bool,
+}
+
+impl Place {
+    fn new(name: &'static str, texts: Vec<Vec<u8>>, scanner: &Automaton) -> Place {
+        // For an address and a form these are found in its pairs, below.
+        let values = || texts.iter().flat_map(|t| t.split(|b| *b == BREAK));
+        Place {
+            name,
+            command: name == "body" && values().any(begins_a_command),
+            prototype: name == "body" && texts.iter().any(|t| has_a_prototype_key(t)),
+            texts: texts
+                .into_iter()
+                .map(|bytes| Text {
+                    hits: scanner.scan(&bytes),
+                    bytes,
+                    flat: OnceCell::new(),
+                })
+                .collect(),
         }
     }
 
-    /// The place a signature matches in, if it does.
-    fn match_signature(&self, sig: &Signature, facts: &HttpFacts) -> Option<&'static str> {
-        let scope = scope(&sig.name);
-        let places: &[(&'static str, &[Vec<u8>])] = match scope {
-            Scope::Everywhere => &[
-                ("address", &self.address),
-                ("headers", &self.head),
-                ("body", &self.body),
-            ],
-            Scope::Address => &[("address", &self.address)],
-            Scope::AddressAndHeaders => &[
-                ("address", &self.address[..1]),
-                ("headers", &self.head[..1]),
-            ],
-            Scope::Nowhere => return None,
-        };
-        // For an injection that is recognised by its meaning, not its bytes.
-        if sig.name == TAUTOLOGY {
-            for (place, texts) in places {
-                if texts.iter().any(|t| always_true(&flatten(t))) {
-                    return Some(place);
+    fn with_pairs(mut self, text: &[u8]) -> Place {
+        let (mut command, mut prototype) = (false, false);
+        pairs(
+            text,
+            |name| prototype |= names_a_prototype(name),
+            |value| command |= begins_a_command(value),
+        );
+        self.command |= command;
+        self.prototype |= prototype;
+        self
+    }
+
+    fn address(address: &[u8], scanner: &Automaton) -> Place {
+        let query = address.iter().position(|b| *b == b'?').map(|i| i + 1);
+        Place::new("address", readings(address.to_vec()), scanner)
+            .with_pairs(&address[query.unwrap_or(address.len())..])
+    }
+
+    /// What a body says, according to its type.
+    fn body(content_type: &[u8], body: &[u8], scanner: &Automaton) -> Place {
+        let new = |texts| Place::new("body", texts, scanner);
+        if body.is_empty() {
+            return new(Vec::new());
+        }
+        match kind(content_type) {
+            Kind::Form => {
+                // How it was sent says nothing: a browser writes every line break
+                // as `%0D%0A`.
+                let mut texts = readings(body.to_vec());
+                if texts.len() > 1 {
+                    texts.remove(0);
+                }
+                new(texts).with_pairs(body)
+            }
+            // The proxy has taken the files out. In doubt, this is the whole body.
+            Kind::Multipart => new(readings(body.to_vec()).into_iter().take(1).collect()),
+            // The bytes decide and not the label, which the sender chose.
+            Kind::Other if is_binary(body) => new(Vec::new()),
+            k => {
+                if k == Kind::Json || looks_like_json(body) {
+                    new(readings(json_text(body)))
+                } else {
+                    new(readings(body.to_vec()))
                 }
             }
+        }
+    }
+}
+
+/// What a signature is compared with.
+struct Look<'a> {
+    places: &'a [Place],
+    /// The beginning of the body whatever it is, for file-format signatures.
+    file_start: &'a [u8],
+    /// Not there when only a later part of the body is looked at.
+    facts: Option<&'a HttpFacts>,
+    patterns: &'a [Pattern],
+}
+
+impl Look<'_> {
+    /// The place a signature matches in, if it does.
+    fn match_signature(&self, sig: &Signature) -> Option<&'static str> {
+        let scope = scope(&sig.name);
+        if scope == Scope::Nowhere {
+            return None;
+        }
+        let places: Vec<(&'static str, &[Text])> = self
+            .places
+            .iter()
+            .filter_map(|p| match scope {
+                Scope::Everywhere => Some((p.name, &p.texts[..])),
+                Scope::Address => (p.name == "address").then_some((p.name, &p.texts[..])),
+                Scope::AddressAndHeaders => {
+                    (p.name != "body").then_some((p.name, &p.texts[..p.texts.len().min(1)]))
+                }
+                Scope::Nowhere => None,
+            })
+            .collect();
+        let first =
+            |is: &dyn Fn(&Place) -> bool| self.places.iter().find(|p| is(p)).map(|p| p.name);
+        match sig.name.as_str() {
+            // On the wire these are patterns. Here they are recognised by what they
+            // mean.
+            COMMAND => return first(&|p| p.command),
+            PROTOTYPE => return first(&|p| p.prototype),
+            TAUTOLOGY => {
+                let found = first(&|p| p.texts.iter().any(|t| always_true(t.flat())));
+                if found.is_some() {
+                    return found;
+                }
+            }
+            _ => {}
         }
         let mut found = None;
         for c in &sig.conditions {
@@ -312,18 +457,27 @@ impl Texts {
                     depth,
                     nocase,
                 } => {
-                    let in_text = |t: &[u8]| holds(pattern, *offset, *depth, *nocase, t);
                     let place = places
                         .iter()
                         // An offset counts from the start of the request.
                         .filter(|(place, _)| *offset == 0 || *place == "headers")
-                        .find(|(_, texts)| texts.iter().any(|t| in_text(t)))
+                        .find(|(_, texts)| {
+                            texts
+                                .iter()
+                                .any(|t| self.holds(pattern, *offset, *depth, *nocase, t))
+                        })
                         .map(|(place, _)| *place)
                         .or_else(|| {
                             let start = scope == Scope::Everywhere
                                 && *offset == 0
                                 && (1..=START as u32).contains(depth)
-                                && in_text(&self.body_start);
+                                && automaton::naive_contains(
+                                    pattern,
+                                    *nocase,
+                                    self.file_start,
+                                    0,
+                                    *depth,
+                                );
                             start.then_some("body")
                         })?;
                     found = found.or(Some(place));
@@ -331,7 +485,7 @@ impl Texts {
                 Condition::Field { field, op, value } => {
                     // A field this minimal parser does not extract cannot be
                     // asserted; treat it as unmet rather than risk a false block.
-                    if !compare(fact_for(*field, facts)?, *op, *value) {
+                    if !compare(fact_for(*field, self.facts?)?, *op, *value) {
                         return None;
                     }
                 }
@@ -341,61 +495,50 @@ impl Texts {
             }
         }
         let sure = places.iter().any(|(place, texts)| {
-            texts.iter().any(|t| {
-                confirmed(
-                    &sig.name,
-                    *place == "body",
-                    self.json && *place == "body",
-                    t,
-                )
-            })
+            texts
+                .iter()
+                .any(|t| confirmed(&sig.name, *place == "body", t))
         });
         // Conditions on numbers alone are about the head.
         (found.is_none() || sure).then(|| found.unwrap_or("headers"))
     }
+
+    /// A window of 4 KB or more is there to bound the work of a kernel that sees
+    /// single packets. Kept, it would let an attacker hide behind a long cookie.
+    fn holds(&self, pattern: &[u8], offset: u32, depth: u32, nocase: bool, text: &Text) -> bool {
+        let depth = if depth >= 4096 { 0 } else { depth };
+        let p = searched(pattern, nocase);
+        match self.patterns.iter().position(|known| *known == p) {
+            Some(id) => automaton::content_matches(
+                pattern,
+                nocase,
+                offset,
+                depth,
+                text.hits.hit(id as u32),
+                &text.bytes,
+            ),
+            None => automaton::naive_contains(pattern, nocase, &text.bytes, offset, depth),
+        }
+    }
+}
+
+/// How a pattern is known to the scanner.
+fn searched(pattern: &[u8], nocase: bool) -> Pattern {
+    Pattern {
+        bytes: if nocase {
+            pattern.iter().map(|b| automaton::fold_byte(*b)).collect()
+        } else {
+            pattern.to_vec()
+        },
+        nocase,
+    }
 }
 
 const TAUTOLOGY: &str = "owasp-sqli-tautology";
+const COMMAND: &str = "owasp-cmdi-chained-command";
+const PROTOTYPE: &str = "owasp-prototype-pollution";
 /// How much of a file is its signature.
 const START: usize = 256;
-
-fn both(text: &[u8]) -> Vec<Vec<u8>> {
-    let mut out = vec![text.to_vec()];
-    if text.iter().any(|b| matches!(b, b'%' | b'+')) {
-        out.push(percent_decode(text));
-    }
-    out
-}
-
-/// A window of 4 KB or more is there to bound the work of a kernel that sees
-/// single packets. Kept, it would let an attacker hide behind a long cookie.
-fn holds(pattern: &[u8], offset: u32, depth: u32, nocase: bool, text: &[u8]) -> bool {
-    let depth = if depth >= 4096 { 0 } else { depth };
-    automaton::naive_contains(pattern, nocase, text, offset, depth)
-}
-
-/// What a body says, according to its type.
-fn body_texts(content_type: &[u8], body: &[u8]) -> Vec<Vec<u8>> {
-    let kind = content_type.to_ascii_lowercase();
-    let is = |what: &[u8]| find_subslice(&kind, what).is_some();
-    if body.is_empty() {
-        return Vec::new();
-    }
-    if is(b"form-urlencoded") {
-        return vec![percent_decode(body)];
-    }
-    if kind.starts_with(b"multipart/") {
-        if let Some(fields) = multipart_fields(content_type, body) {
-            return vec![fields];
-        }
-    }
-    let text = is(b"json") || is(b"xml") || is(b"text/") || is(b"graphql") || is(b"javascript");
-    // Otherwise the bytes decide and not the label, which the sender chose.
-    if !text && is_binary(body) {
-        return Vec::new();
-    }
-    both(body)
-}
 
 fn is_binary(body: &[u8]) -> bool {
     let start = &body[..body.len().min(1024)];
@@ -403,70 +546,36 @@ fn is_binary(body: &[u8]) -> bool {
     start.iter().filter(control).count() * 50 > start.len()
 }
 
-/// The fields of a multipart form, and of its files only the headers. `None` if
-/// it is not clear where the parts begin.
-fn multipart_fields(content_type: &[u8], body: &[u8]) -> Option<Vec<u8>> {
-    let lower = content_type.to_ascii_lowercase();
-    let at = find_subslice(&lower, b"boundary=")? + 9;
-    if find_subslice(&lower[at..], b"boundary").is_some() {
-        return None;
-    }
-    let value = &content_type[at..];
-    let boundary = match value.strip_prefix(b"\"") {
-        Some(quoted) => quoted.split(|b| *b == b'"').next()?,
-        None => trim_ascii(value.split(|b| *b == b';').next()?),
-    };
-    if boundary.is_empty() {
-        return None;
-    }
-    let delimiter = [b"--", boundary].concat();
-    let mut fields = Vec::new();
-    let mut rest = body;
-    find_subslice(rest, &delimiter)?;
-    while !rest.is_empty() {
-        let end = find_subslice(rest, &delimiter).unwrap_or(rest.len());
-        let part = &rest[..end];
-        let headers = find_subslice(part, b"\r\n\r\n").unwrap_or(part.len());
-        let is_file = find_subslice(&part[..headers].to_ascii_lowercase(), b"filename").is_some();
-        fields.extend_from_slice(if is_file { &part[..headers] } else { part });
-        fields.push(b'\n');
-        rest = rest.get(end + delimiter.len()..).unwrap_or_default();
-    }
-    Some(fields)
-}
-
 /// A second look at a match that ordinary text can produce.
-fn confirmed(signature: &str, in_body: bool, json: bool, text: &[u8]) -> bool {
-    let closed = |open: &[u8], close: &[u8]| is_closed(text, open, close, json);
+fn confirmed(signature: &str, in_body: bool, text: &Text) -> bool {
+    let t = &text.bytes;
     match signature {
-        "web-sqli-union-select" => selects_a_union(&flatten(text)),
-        "owasp-cmdi-substitution" => closed(b"$(", b")"),
-        "web-expression-injection" => closed(b"${", b"}"),
-        "web-template-injection-braces" => closed(b"{{", b"}}"),
+        "web-sqli-union-select" => selects_a_union(text.flat()),
+        "owasp-cmdi-substitution" => is_closed(t, b"$(", b")"),
+        "web-expression-injection" => is_closed(t, b"${", b"}"),
+        "web-template-injection-braces" => is_closed(t, b"{{", b"}}"),
         // One level up is a link in an article.
-        "http-path-traversal" if in_body => find_subslice(text, b"../../../").is_some(),
-        "http-path-traversal" => find_subslice(text, b"../").is_some(),
+        "http-path-traversal" if in_body => find_subslice(t, b"../../../").is_some(),
+        "http-path-traversal" => find_subslice(t, b"../").is_some(),
         _ => true,
     }
 }
 
-/// Whether something opened is closed again, with something in it. An opener
-/// that never is, is a password. In JSON the string it is in has to contain the
-/// end as well: `{"password":"x${9"}` has a `}`, too.
-fn is_closed(text: &[u8], open: &[u8], close: &[u8], json: bool) -> bool {
+/// Whether something opened is closed again in the same value, with something in
+/// it. An opener that never is, is a password.
+fn is_closed(text: &[u8], open: &[u8], close: &[u8]) -> bool {
     let mut opened = None; // where the last opener ended
-    let mut quotes = 0; // since then
     let mut i = 0;
     while i < text.len() {
         if text[i..].starts_with(open) {
             i += open.len();
-            (opened, quotes) = (Some(i), 0);
+            opened = Some(i);
             continue;
         }
-        if text[i] == b'"' && (i == 0 || text[i - 1] != b'\\') {
-            quotes += 1;
+        if text[i] == BREAK {
+            opened = None;
         } else if text[i..].starts_with(close) {
-            if opened.is_some_and(|start| i > start) && !(json && quotes % 2 == 1) {
+            if opened.is_some_and(|start| i > start) {
                 return true;
             }
             opened = None;
@@ -618,71 +727,10 @@ fn compare(actual: u64, op: CompareOp, value: u64) -> bool {
     }
 }
 
-/// Percent-decode a request so an encoded payload matches the same signature
-/// its plaintext form would. `+` becomes a space (query-string convention). A
-/// malformed `%` escape is left literal rather than dropped, so nothing an
-/// attacker sends can shrink the buffer past what a decoder downstream sees.
-fn percent_decode(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        match input[i] {
-            b'%' if i + 2 < input.len() => match (hex_val(input[i + 1]), hex_val(input[i + 2])) {
-                (Some(h), Some(l)) => {
-                    out.push((h << 4) | l);
-                    i += 3;
-                }
-                _ => {
-                    out.push(b'%');
-                    i += 1;
-                }
-            },
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 // --- small byte helpers, no allocation --------------------------------------
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
 
 fn trim_cr(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
-}
-
-fn trim_ascii(b: &[u8]) -> &[u8] {
-    let start = b
-        .iter()
-        .position(|c| !c.is_ascii_whitespace())
-        .unwrap_or(b.len());
-    let end = b
-        .iter()
-        .rposition(|c| !c.is_ascii_whitespace())
-        .map(|i| i + 1)
-        .unwrap_or(start);
-    &b[start..end]
 }
 
 fn strip_prefix_ci<'a>(line: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
@@ -847,10 +895,14 @@ mod tests {
         let e = engine();
         for piece in [
             "/* ", "/*!", "or ", "||", "or(", "or'", "union(", "union ", "${", "$(", "{{", "${\"}",
-            "--B", "%", "../", "or 1=",
+            "--B", "%", "../", "or 1=", "%25", "&", "&;id", "\\u0025", "\"", "\\", "\\u",
         ] {
             let body = piece.repeat((64 << 10) / piece.len());
-            for kind in ["application/json", "multipart/form-data; boundary=B"] {
+            for kind in [
+                "application/json",
+                "multipart/form-data; boundary=B",
+                "application/x-www-form-urlencoded",
+            ] {
                 let head = format!("POST /x HTTP/1.1\r\nHost: x\r\nContent-Type: {kind}\r\n\r\n");
                 let t = std::time::Instant::now();
                 e.inspect(format!("{head}{body}").as_bytes());
@@ -896,21 +948,16 @@ mod tests {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             always_true(&flatten(&text));
             selects_a_union(&flatten(&text));
-            body_texts(b"multipart/form-data; boundary=B", &text);
+            let json = json_text(&text);
+            has_a_prototype_key(&json);
+            for reading in readings(json) {
+                begins_a_command(&reading);
+            }
             if i % 40 == 0 {
                 e.inspect(&text);
                 e.inspect(&[b"POST / HTTP/1.1\r\n\r\n", &text[..]].concat());
             }
         }
-    }
-
-    #[test]
-    fn percent_decoding_is_tolerant_of_malformed_escapes() {
-        assert_eq!(percent_decode(b"a%20b"), b"a b");
-        assert_eq!(percent_decode(b"a+b"), b"a b");
-        // A stray `%` with no valid hex must survive, not vanish.
-        assert_eq!(percent_decode(b"100%"), b"100%");
-        assert_eq!(percent_decode(b"a%zzb"), b"a%zzb");
     }
 
     #[test]

@@ -41,3 +41,16 @@ header_timeout_seconds = 10
 
 # How much of a body is inspected. The rest is passed on as it arrives.
 inspect_kilobytes = 64
+
+# The same for forms and JSON, counted after unpacking, and for all the fields of
+# an upload together (never its files). Left out, it is inspect_kilobytes. At most
+# 8192. A request waits until this much of its form has arrived and was searched, so
+# memory and time grow with it: on our 4-core test machine 64 KB of JSON took about
+# 6 ms, and 1024 KB take about sixteen times that.
+# inspect_form_kilobytes = 1024
+
+# What happens to a form or JSON that is longer, or that cannot be read because it
+# is compressed in an unknown way, damaged, or in an unusual character set.
+# "pass"   pass it on and report it
+# "refuse" answer it with 413 or 415. Only in mode "block"; in "log" it is reported.
+# uninspected_forms = "pass"

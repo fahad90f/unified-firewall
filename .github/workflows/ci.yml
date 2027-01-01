@@ -30,6 +30,8 @@ jobs:
       # same kind of cfg-gated code and gets the same treatment: build, test, and
       # lint it in the configuration that actually compiles rustls in.
       - run: cargo test -p ufw-cli --features tls
+      # How long the WAF takes means something only in the build people get.
+      - run: cargo test --release -p ufw-daemon --test waf_disguise
       - run: cargo clippy -p ufw-cli --all-targets --features tls -- -D warnings
       - run: make policies
       # A CycloneDX SBOM straight from the committed lockfile — reproducible,

@@ -4,15 +4,18 @@
 //! * One connection from the web server carries many requests. Towards the
 //!   application every request gets a connection of its own, so there is no
 //!   second request on it that the two of us could disagree about.
-//! * The first part of a body ([`Config::inspect_bytes`]) is read and inspected
-//!   before the application hears of the request. The rest is passed on as it
-//!   arrives and never collected, and so is every response.
+//! * The first part of a body ([`Config::inspect_bytes`], for forms and JSON
+//!   [`Config::inspect_form_bytes`]) is read, unpacked and inspected before the
+//!   application hears of the request. The rest is passed on as it arrives and never
+//!   collected, and so is every response. The fields of an upload are inspected on
+//!   the way, and an attack in one ends the connection to the application before the
+//!   request is complete.
 //! * Everything a client can hold open is limited in number or in time.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ufw_shared::policy_types::Cidr;
@@ -21,6 +24,7 @@ use crate::duplex::{self, is_timeout, Line, ReadHalf, WriteHalf};
 use crate::http1::{self, BodyReader, Buffered, Framing, Header, Refusal, Request, Response};
 use crate::tls::MaybeTls;
 use crate::waf::{WafEngine, WafHit};
+use crate::waf_text::{Packaging, Unseen};
 
 /// An idle connection is closed only after the web server would have closed it,
 /// so that it never sends a request into a connection that is just going away.
@@ -45,6 +49,10 @@ pub struct Config {
     pub trusted_proxies: Vec<Cidr>,
     pub exceptions: Vec<Exception>,
     pub inspect_bytes: usize,
+    /// The same for forms and JSON, and for all the fields of an upload together.
+    pub inspect_form_bytes: usize,
+    /// Refuse a form or JSON that cannot be inspected completely.
+    pub refuse_uninspected: bool,
     pub max_connections: usize,
     pub header_timeout: Duration,
     /// Whether clients reach us over TLS.
@@ -100,6 +108,8 @@ pub struct Counters {
     /// Requests that matched a signature, blocked or not.
     pub flagged: AtomicU64,
     pub blocked: AtomicU64,
+    /// Forms and JSON that were too long or unreadable, refused or not.
+    pub uninspected: AtomicU64,
     /// Requests refused because they were not proper HTTP.
     pub refused: AtomicU64,
     /// When a request last came from another machine.
@@ -248,7 +258,13 @@ impl Proxy {
             return Next::Close;
         }
         let mut body = BodyReader::new(request.framing);
-        let start = match self.first_part(client, &mut body) {
+        let packaging = Packaging::of(&request.headers);
+        let limit = if packaging.is_form() {
+            self.config.inspect_form_bytes
+        } else {
+            self.config.inspect_bytes
+        };
+        let start = match self.first_part(client, &mut body, limit) {
             Ok(b) => b,
             Err(refusal) => {
                 self.refuse(writer, visitor, refusal);
@@ -256,19 +272,22 @@ impl Proxy {
             }
         };
 
-        if let Some(hit) = self.inspect(request, &start) {
-            self.counters.flagged.fetch_add(1, Ordering::Relaxed);
-            self.report(visitor, request, &hit);
-            if self.config.block {
-                self.counters.blocked.fetch_add(1, Ordering::Relaxed);
-                let text = format!(
-                    "{{\"blocked\":true,\"signature\":\"{}\",\"severity\":\"{}\"}}",
-                    hit.signature,
-                    hit.severity.as_str()
-                );
-                let _ = writer.write_all(&answer(403, "application/json", &text));
-                return Next::Close;
+        let skip = self.skipped(&request.target);
+        let mut fields = packaging.fields(self.config.inspect_form_bytes);
+        let (text, unseen) = match &mut fields {
+            Some(f) => {
+                let text = f.feed(&start, body.is_done());
+                (text, f.is_too_long().then_some(Unseen::TooLong))
             }
+            None => packaging.open(start.clone(), body.is_done(), limit),
+        };
+        let refusal = skip.as_ref().and_then(|skip| {
+            let hit = self.engine.judge(request, &text, |s| skip.contains(&s));
+            self.verdict(visitor, request, hit, unseen)
+        });
+        if let Some(answer) = refusal {
+            let _ = writer.write_all(&answer);
+            return Next::Close;
         }
 
         let complete = body.is_done();
@@ -295,30 +314,39 @@ impl Proxy {
             .and_then(|()| http1::write_piece(&mut out, &start, chunked));
 
         if complete {
-            return self.relay(
-                Some(client),
-                writer,
-                line,
-                &up,
-                request,
-                &AtomicBool::new(false),
-            );
+            return self.relay(Some(client), writer, line, &up, request, &Upload::default());
         }
         if sent.is_err() {
             body = BodyReader::new(Framing::None);
         }
         let over = AtomicBool::new(false);
-        let uploading = AtomicBool::new(true);
+        let progress = Upload::default();
+        progress.running.store(true, Ordering::SeqCst);
+        let mut check = |piece: &[u8], end: bool| {
+            let (fields, skip) = (fields.as_mut()?, skip.as_ref()?);
+            let text = fields.feed(piece, end);
+            let unseen = fields.is_too_long().then_some(Unseen::TooLong);
+            let hit = if text.is_empty() {
+                None
+            } else {
+                self.engine.judge_fields(&text, |s| skip.contains(&s))
+            };
+            self.verdict(visitor, request, hit, unseen)
+        };
         std::thread::scope(|scope| {
             let upload = scope.spawn(|| {
-                let whole = upload(client, body, &up, chunked, &over);
-                uploading.store(false, Ordering::SeqCst);
+                let whole = upload(client, body, &up, chunked, &over, |piece, end| {
+                    let answer = check(piece, end)?;
+                    let _ = progress.refused.set(answer);
+                    Some(())
+                });
+                progress.running.store(false, Ordering::SeqCst);
                 if !whole {
                     drain(client, &over);
                 }
                 whole
             });
-            let next = self.relay(None, writer, line, &up, request, &uploading);
+            let next = self.relay(None, writer, line, &up, request, &progress);
             // The answer is complete. Normally so is the upload.
             let patience = Instant::now() + Duration::from_millis(500);
             while !upload.is_finished() && Instant::now() < patience {
@@ -338,12 +366,17 @@ impl Proxy {
     }
 
     /// The part of the body that is inspected.
-    fn first_part(&self, client: &mut Client, body: &mut BodyReader) -> Result<Vec<u8>, Refusal> {
+    fn first_part(
+        &self,
+        client: &mut Client,
+        body: &mut BodyReader,
+        limit: usize,
+    ) -> Result<Vec<u8>, Refusal> {
         let mut start = Vec::new();
         let mut buf = [0u8; 16 * 1024];
         let deadline = Instant::now() + 2 * BODY_PAUSE;
-        while !body.is_done() && start.len() < self.config.inspect_bytes {
-            let room = buf.len().min(self.config.inspect_bytes - start.len());
+        while !body.is_done() && start.len() < limit {
+            let room = buf.len().min(limit - start.len());
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() || client.inner.set_timeout(left).is_err() {
                 return Err(TOO_SLOW);
@@ -368,21 +401,70 @@ impl Proxy {
         Ok(start)
     }
 
-    fn inspect(&self, request: &Request, start: &[u8]) -> Option<WafHit> {
-        let skipped: Vec<&Exception> = self
-            .config
-            .exceptions
-            .iter()
-            .filter(|e| e.covers(&request.target))
-            .collect();
-        if skipped.iter().any(|e| e.signatures.is_empty()) {
+    /// The signatures that do not apply to an address. `None` if that is all.
+    fn skipped(&self, target: &[u8]) -> Option<Vec<&str>> {
+        let mut out = Vec::new();
+        for e in self.config.exceptions.iter().filter(|e| e.covers(target)) {
+            if e.signatures.is_empty() {
+                return None;
+            }
+            out.extend(e.signatures.iter().map(String::as_str));
+        }
+        Some(out)
+    }
+
+    /// Count and report what was found. Returns the answer if that is a refusal.
+    fn verdict(
+        &self,
+        visitor: IpAddr,
+        request: &Request,
+        hit: Option<WafHit>,
+        unseen: Option<Unseen>,
+    ) -> Option<Vec<u8>> {
+        let block = self.config.block;
+        if let Some(hit) = hit {
+            self.counters.flagged.fetch_add(1, Ordering::Relaxed);
+            let did = if block { "blocked" } else { "would block" };
+            let what = format!(
+                "{} ({}) in the {}",
+                hit.signature,
+                hit.severity.as_str(),
+                hit.place
+            );
+            self.report(did, visitor, request, &what);
+            if !block {
+                return None;
+            }
+            self.counters.blocked.fetch_add(1, Ordering::Relaxed);
+            let text = format!(
+                "{{\"blocked\":true,\"signature\":\"{}\",\"severity\":\"{}\"}}",
+                hit.signature,
+                hit.severity.as_str()
+            );
+            return Some(answer(403, "application/json", &text));
+        }
+        let unseen = unseen?;
+        self.counters.uninspected.fetch_add(1, Ordering::Relaxed);
+        let (status, why) = match unseen {
+            Unseen::TooLong => {
+                let kb = self.config.inspect_form_bytes / 1024;
+                (413, format!("it is longer than {kb} KB"))
+            }
+            Unseen::Unreadable(why) => (415, why.to_string()),
+        };
+        let refuse = self.config.refuse_uninspected;
+        let did = match (refuse, block) {
+            (true, true) => "refused",
+            (true, false) => "would refuse",
+            _ => "passed without being inspected completely",
+        };
+        self.report(did, visitor, request, &why);
+        if !(refuse && block) {
             return None;
         }
-        self.engine.judge(request, start, |signature| {
-            skipped
-                .iter()
-                .any(|e| e.signatures.iter().any(|s| s == signature))
-        })
+        self.counters.blocked.fetch_add(1, Ordering::Relaxed);
+        let text = format!("{{\"blocked\":true,\"reason\":\"{why}\"}}");
+        Some(answer(status, "application/json", &text))
     }
 
     /// Which machine a request came from. Every proxy we trust is asked for the
@@ -512,12 +594,16 @@ impl Proxy {
         line: &Line,
         up: &TcpStream,
         request: &Request,
-        uploading: &AtomicBool,
+        upload: &Upload,
     ) -> Next {
         let mut from = Buffered::new(up);
         let response = loop {
-            let head = match wait_for_head(&mut from, client.as_deref(), uploading) {
+            let head = match wait_for_head(&mut from, client.as_deref(), &upload.running) {
                 Ok(head) => head,
+                Err(_) if upload.refused.get().is_some() => {
+                    let _ = writer.write_all(upload.refused.get().map_or(&[], |a| a));
+                    return Next::Close;
+                }
                 Err(e) => {
                     if e.kind() != io::ErrorKind::ConnectionAborted {
                         let (status, text) = if is_timeout(&e) {
@@ -623,22 +709,14 @@ impl Proxy {
         let _ = writer.write_all(&answer(r.status, "text/plain", &format!("{}\n", r.why)));
     }
 
-    fn report(&self, visitor: IpAddr, request: &Request, hit: &WafHit) {
-        let did = if self.config.block {
-            "blocked"
-        } else {
-            "would block"
-        };
+    fn report(&self, did: &str, visitor: IpAddr, request: &Request, what: &str) {
         // The path only: what follows it can be a password. Escaped, because a
         // visitor chose it and must not be able to write lines of their own.
         let path = request.target.split(|b| *b == b'?').next().unwrap_or(b"");
         let path = path[..path.len().min(200)].escape_ascii();
         self.say(format!(
-            "ufw-waf: {did} {visitor} {} {path}: {} ({}) in the {}",
-            request.method,
-            hit.signature,
-            hit.severity.as_str(),
-            hit.place,
+            "ufw-waf: {did} {visitor} {} {path}: {what}",
+            request.method
         ));
     }
 
@@ -661,6 +739,15 @@ const TOO_SLOW: Refusal = Refusal {
     status: 408,
     why: "the request took too long",
 };
+
+/// How an upload is doing that is passed on while the application may already be
+/// answering.
+#[derive(Default)]
+struct Upload {
+    running: AtomicBool,
+    /// What to tell the client instead, because of something in a later part.
+    refused: OnceLock<Vec<u8>>,
+}
 
 /// Room for one connection, given back when it ends, however it ends.
 pub struct Slot<'a>(&'a AtomicUsize);
@@ -701,13 +788,15 @@ impl LogBudget {
     }
 }
 
-/// Pass the rest of an upload on. True if it was complete.
+/// Pass the rest of an upload on. True if it was complete. `check` sees every piece
+/// before the application does, and ends it by returning something.
 fn upload(
     client: &mut Client,
     mut body: BodyReader,
     mut up: &TcpStream,
     chunked: bool,
     over: &AtomicBool,
+    mut check: impl FnMut(&[u8], bool) -> Option<()>,
 ) -> bool {
     let mut buf = vec![0u8; 64 * 1024];
     let mut heard = Instant::now();
@@ -715,10 +804,17 @@ fn upload(
         let _ = client.inner.set_timeout(LOOK);
         match body.read(client, &mut buf) {
             Ok(0) => {
+                // Only now a chunked body says that it is complete.
+                if chunked && check(&[], true).is_some() {
+                    break;
+                }
                 return !chunked || up.write_all(b"0\r\n\r\n").is_ok();
             }
             Ok(n) => {
                 heard = Instant::now();
+                if check(&buf[..n], body.is_done()).is_some() {
+                    break;
+                }
                 // It does not want the rest. Its answer says why.
                 if http1::write_piece(&mut up, &buf[..n], chunked).is_err() {
                     return false;
@@ -898,6 +994,8 @@ fn answer(status: u16, kind: &str, text: &str) -> Vec<u8> {
         403 => "Forbidden",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
         502 => "Bad Gateway",
