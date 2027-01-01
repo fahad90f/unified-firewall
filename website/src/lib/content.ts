@@ -171,11 +171,11 @@ export const FEED_LINES: { verb: string; detail: string; verdict: "BLOCKED" | "D
 
 /** The Linux package, hosted on the site itself (served from /public). */
 export const LINUX_DEB = {
-  version: "0.2.0",
+  version: "0.2.1",
   arch: "amd64",
-  file: "unified-firewall_0.2.0_amd64.deb",
+  file: "unified-firewall_0.2.1_amd64.deb",
   size: "2.4 MB",
-  sha256: "c5a08561de63850fc5133a1b236cf5514476fdc05cf9604059126657f94a1713",
+  sha256: "5cdf228a3500b66bb87182b267fcc972c8c28156450f026a63103088041f3a2d",
 };
 
 export const LINUX_DOWNLOAD_URL =
