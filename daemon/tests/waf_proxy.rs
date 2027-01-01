@@ -870,6 +870,7 @@ fn the_status_tells_visitors_from_silence() {
 #[cfg(feature = "tls")]
 #[test]
 fn over_tls_both_directions_are_open_at_the_same_time() {
+    use std::process::{Command, Stdio};
     let dir = std::env::temp_dir().join(format!("ufw-waf-tls-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));

@@ -253,7 +253,9 @@ real_sshd; echo $HOOK | $NFT alerts set-webhook >/dev/null
 echo 'Accepted publickey for deploy from 198.51.100.200 port 4000 ssh2: ED25519 SHA256:abc' > /run/journal
 check; echo "start=$(got) $(last | grep -c 198.51.100.200)"
 # Somebody is logged in while it looks; the journal says nothing.
-login 'sleep 3' & sleep 1; check; echo "live=$(got) $(last | grep -c $OWNER)"; wait $!
+login 'touch /run/in; until [ -e /run/seen ]; do sleep 0.1; done' &
+until [ -e /run/in ]; do sleep 0.1; done
+check; echo "live=$(got) $(last | grep -c $OWNER)"; touch /run/seen; wait $!
 login true; check; echo "again=$(got)"
 cat > /run/journal <<'J'
 Failed password for root from 203.0.113.9 port 4000 ssh2
